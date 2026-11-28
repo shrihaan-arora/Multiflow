@@ -1,0 +1,16 @@
+# Xcode & SwiftPM
+.DS_Store
+.build/
+.swiftpm/
+xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Logs & local environment
+*.log
+.env
+.env.*
