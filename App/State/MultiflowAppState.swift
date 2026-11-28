@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import Observation
 import MultiflowCore
+import MultiflowTransport
 
 /// Persistent sidebar destinations for the Multiflow macOS application.
 public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
@@ -89,8 +90,17 @@ public final class MultiflowAppState {
     public private(set) var isProbing: Bool = false
     public private(set) var statusBannerMessage: String?
 
+    // Experimental Milestone 7 Multipath Transport Lab (strictly opt-in, disabled by default)
+    public var isExperimentalTransportEnabled: Bool = false
+    public private(set) var isRunningExperimentalTransfer: Bool = false
+    public private(set) var experimentalTransportMetrics: TransportMetricsSnapshot = TransportMetricsSnapshot()
+    public private(set) var experimentalBenchmarkResults: [SimulatedBenchmarkScenarioResult] = []
+    public private(set) var lastExperimentByteMatch: Bool?
+
     private let connectionManager: ConnectionManager
     private var subscriptionTask: Task<Void, Never>?
+    private var experimentalRelay: TransportRelay?
+    private var experimentalClient: TransportClient?
 
     public init(connectionManager: ConnectionManager = ConnectionManager()) {
         self.connectionManager = connectionManager
@@ -233,6 +243,78 @@ public final class MultiflowAppState {
     public func updateHistoryLimit(_ newLimit: Int) {
         self.historyWindowLimit = max(30, min(300, newLimit))
         trimHistories()
+    }
+
+    // MARK: - Experimental Multipath Transport Lab (Milestone 7, Opt-In)
+
+    public func setExperimentalTransportEnabled(_ enabled: Bool) async {
+        isExperimentalTransportEnabled = enabled
+        if !enabled {
+            await experimentalClient?.closeSession()
+            experimentalClient = nil
+            experimentalRelay = nil
+            experimentalTransportMetrics = TransportMetricsSnapshot()
+            experimentalBenchmarkResults = []
+            lastExperimentByteMatch = nil
+        } else {
+            let relay = TransportRelay(configuration: .simulatedLabDefault)
+            let client = TransportClient(configuration: .simulatedLabDefault, origin: .simulated, relay: relay)
+            let wifiSim = SimulatedTransportPath(
+                pathId: 1,
+                label: "Simulated Wi-Fi",
+                interfaceName: "sim-wifi",
+                isMetered: false,
+                profile: SimulatedPathProfile(baseLatencyMilliseconds: 20, jitterSpanMilliseconds: 4, throughputBytesPerSecond: 2_200_000, maxInflight: 24),
+                delayScale: 0.2
+            )
+            let usbSim = SimulatedTransportPath(
+                pathId: 2,
+                label: "Simulated USB",
+                interfaceName: "sim-usb",
+                isMetered: true,
+                profile: SimulatedPathProfile(baseLatencyMilliseconds: 55, jitterSpanMilliseconds: 9, throughputBytesPerSecond: 1_200_000, maxInflight: 16),
+                delayScale: 0.2
+            )
+            await client.registerPath(wifiSim)
+            await client.registerPath(usbSim)
+            self.experimentalRelay = relay
+            self.experimentalClient = client
+            self.experimentalTransportMetrics = await client.snapshot()
+        }
+    }
+
+    public func runSimulatedMultipathExperiment() async {
+        guard isExperimentalTransportEnabled, !isRunningExperimentalTransfer else { return }
+        if experimentalClient == nil {
+            await setExperimentalTransportEnabled(true)
+        }
+        guard let client = experimentalClient, let relay = experimentalRelay else { return }
+
+        isRunningExperimentalTransfer = true
+        defer { isRunningExperimentalTransfer = false }
+
+        do {
+            let payload = MultipathBenchmarkRunner.deterministicPayload(byteCount: 24_000)
+            let sid = try await client.establishSession()
+            let metrics = try await client.sendPayload(payload, maxRetriesPerFrame: 4)
+            let reconstructed = await relay.reconstructedData(for: sid)
+            experimentalTransportMetrics = metrics
+            lastExperimentByteMatch = (reconstructed == payload)
+        } catch {
+            statusBannerMessage = "Experimental transfer failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func runSimulatedBenchmarkSuite() async {
+        guard isExperimentalTransportEnabled, !isRunningExperimentalTransfer else { return }
+        isRunningExperimentalTransfer = true
+        defer { isRunningExperimentalTransfer = false }
+
+        do {
+            experimentalBenchmarkResults = try await MultipathBenchmarkRunner.runSimulatedComparisonSuite(payloadSizeBytes: 36_000)
+        } catch {
+            statusBannerMessage = "Benchmark failed: \(error.localizedDescription)"
+        }
     }
 
     // MARK: - Computed View Helpers

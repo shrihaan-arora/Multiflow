@@ -147,6 +147,26 @@ public struct SettingsView: View {
                         }
                     }
                 }
+
+                // 4. Experimental Features (Disabled by Default)
+                MultiflowCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("Experimental Multipath Transport Lab (Milestone 7)", systemImage: "flask")
+                            .font(.headline)
+
+                        Toggle(
+                            "Enable Isolated Multipath Transport Proof of Concept",
+                            isOn: Binding(
+                                get: { appState.isExperimentalTransportEnabled },
+                                set: { enabled in Task { await appState.setExperimentalTransportEnabled(enabled) } }
+                            )
+                        )
+
+                        Text("Disabled by default. Runs isolated simulated / local loopback framing experiments inside Scheduling without modifying macOS routing tables or system traffic.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             .padding(MultiflowTheme.Spacing.lg)
         }

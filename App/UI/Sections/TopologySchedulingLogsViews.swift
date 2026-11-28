@@ -117,6 +117,8 @@ public struct SchedulingView: View {
 
                 SchedulerRecommendationView(report: appState.state.scheduleReport)
 
+                ExperimentalTransportPanel(appState: appState)
+
                 MultiflowCard {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("How Scoring Works")
