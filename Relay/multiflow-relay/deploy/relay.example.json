@@ -1,0 +1,16 @@
+{
+  "bind_address": "0.0.0.0:5895",
+  "identity_key_hex": "REPLACE_WITH_KEYGEN_32_BYTE_SEED_HEX",
+  "psk_hex": "REPLACE_WITH_KEYGEN_32_BYTE_PSK_HEX",
+  "require_psk": true,
+  "require_client_signature": false,
+  "allowed_client_pubkeys_hex": [],
+  "max_active_sessions": 64,
+  "session_timeout_seconds": 60,
+  "handshake_skew_seconds": 300,
+  "max_handshakes_per_ip_per_minute": 30,
+  "max_reorder_window_frames": 512,
+  "max_buffered_bytes_per_session": 2097152,
+  "reorder_timeout_ms": 120,
+  "metrics_interval_seconds": 15
+}

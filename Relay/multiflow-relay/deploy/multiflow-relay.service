@@ -1,0 +1,22 @@
+[Unit]
+Description=Multiflow Authenticated Multipath UDP Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=multiflow
+Group=multiflow
+ExecStart=/usr/local/bin/multiflow-relay serve --config /etc/multiflow/relay.json
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/multiflow
+CapabilityBoundingSet=
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target
