@@ -1,9 +1,9 @@
-# DualFlow Security & Privacy Policy
+# Multiflow Security & Privacy Policy
 
 ## Privacy-First Local Processing
 
 - All interface discovery, routing table inspection, throughput counter reading, and health telemetry remain **100% local** on the user's Mac.
-- DualFlow includes zero analytics SDKs, zero cloud telemetry, and zero third-party networking dependencies.
+- Multiflow includes zero analytics SDKs, zero cloud telemetry, and zero third-party networking dependencies.
 - Never commit or log personal public IP addresses, MAC hardware addresses in shared diagnostics, device UDIDs, Wi-Fi passwords, or credentials.
 
 ## Phase 1 Privilege & Sandbox Posture
@@ -13,8 +13,9 @@
 
 ## Cellular Data Protection
 
-- Active bandwidth capacity tests over iPhone USB tethering are **disabled by default** and must only run on explicit user action.
-- Passive throughput relies strictly on local kernel byte counters (`if_data64`), consuming zero network bytes.
+- Passive monitoring (`IFMIB_IFDATA` local counter polling) is the **default** and consumes zero network bytes.
+- Active bandwidth capacity benchmarks over cellular / iPhone USB tethering are **disabled by default** and must never run silently.
+- Lightweight interface-pinned probes (`PathProber`) require explicit opt-in for expensive/cellular-backed interfaces (`.iPhoneUSB`, `.cellular`) and have strict bounded timeouts and configurable intervals.
 
 ## Future Bonding Security Requirements (Phase 3+)
 

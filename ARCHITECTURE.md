@@ -1,31 +1,31 @@
-# DualFlow Architecture & Networking Foundations
+# Multiflow Architecture & Networking Foundations
 
 ## 1. System Architecture Overview
 
-DualFlow follows a strict separation between **Core Systems/Networking (`DualFlowCore`)** and **Presentation (`DualFlow` macOS App)**.
+Multiflow follows a strict separation between **Core Systems/Networking (`MultiflowCore`)** and **Presentation (`Multiflow` macOS App)**.
 
 ```text
-DualFlow (SwiftUI App, @MainActor)
+Multiflow (SwiftUI App, @MainActor)
    │
    ▼
-DualFlowCore (Swift 6 Package, Strict Concurrency)
-   ├── InterfaceDiscovery   (NWPathMonitor + SystemConfiguration + getifaddrs + CoreWLAN + if_mib)
+MultiflowCore (Swift 6 Package, Strict Concurrency)
+   ├── InterfaceDiscovery   (NWPathMonitor + SystemConfiguration + getifaddrs + CoreWLAN + IOKit + if_mib)
    ├── RoutingManager       (Read-only BSD sysctl NET_RT_DUMP route table inspection)
-   ├── NetworkMonitor       (Phase 1 Milestone 2: ifmibdata byte deltas + interface-pinned probes)
+   ├── NetworkMonitor       (ifmibdata counter deltas + interface-pinned NWParameters.requiredInterface probes)
    ├── ConnectionManager    (Phase 1 Milestone 3: Interface lifecycle & tether state coordination)
-   └── TrafficScheduler     (Phase 1 Milestone 3: Analytical/simulated path scoring)
+   └── TrafficScheduler     (Phase 1 Milestone 3: Analytical/simulated path score)
 ```
 
-Hardware/OS interactions sit behind Sendable protocols (`InterfaceDataSource`, `RouteTableReader`) so all classification, route parsing, and state logic can be verified deterministically in unit tests using mock snapshots without requiring a physical iPhone or specific CI runner hardware.
+Hardware/OS interactions sit behind Sendable protocols (`InterfaceDataSource`, `RouteTableReader`, `MIBCounterSource`, `PathProber`) so all classification, route parsing, throughput math, jitter/RTT statistics, and state logic can be verified deterministically in unit tests using mock snapshots without requiring a physical iPhone or specific CI runner hardware.
 
 ---
 
-## 2. Core Networking Concepts in DualFlow
+## 2. Core Networking Concepts in Multiflow
 
 ### Multihoming & Network Interfaces
 A host is **multihomed** when it has two or more active network interfaces with assigned IP addresses (e.g., campus Wi-Fi and an iPhone USB-C CDC/NCM Ethernet gadget). Each interface is represented in the XNU kernel by an `ifnet` entry with an interface index (`if_index`), BSD name (`en*`, `utun*`, `lo0`), link-layer MTU, and flags (`IFF_UP`, `IFF_RUNNING`).
 
-*Important macOS behavior:* iPhone USB tethering presents as a **wired Ethernet (`nw_interface_type_wired` / `kSCNetworkInterfaceTypeEthernet`)** interface rather than `cellular`, though macOS propagates expense/constrained flags and SystemConfiguration identifies the device hardware name (`iPhone USB`). DualFlow discovers interfaces dynamically rather than hardcoding BSD names like `en0` or `en5`.
+*Important macOS behavior:* iPhone USB tethering presents as a **wired Ethernet (`nw_interface_type_wired` / `kSCNetworkInterfaceTypeEthernet`)** interface rather than `cellular`, though macOS propagates expense/constrained flags and SystemConfiguration/IOKit identifies the Apple USB tether hardware. Multiflow discovers interfaces dynamically rather than hardcoding BSD names like `en0` or `en5`.
 
 ### Routing Tables & Default Gateways
 The kernel Routing Information Base (RIB) maps destination prefixes and netmasks to next-hop gateways (`RTF_GATEWAY`) and outbound interfaces (`rtm_index`).
@@ -61,4 +61,4 @@ Every TCP connection is uniquely identified by `(source IP, source port, destina
 
 - **Phase 1 (Current):** Unsandboxed prototype for discovery, read-only routing table inspection, passive `if_mib` byte-delta throughput, interface-pinned probes, and an analytical scheduler. Zero system route mutation, zero tunneling, zero packet interception.
 - **Phase 2:** Live health scoring, automatic failover advisor, and optional opt-in local proxy for per-connection scheduling.
-- **Phase 3+:** Evaluate App Sandbox + `NEPacketTunnelProvider` System Extension paired with a remote DualFlow aggregation server.
+- **Phase 3+:** Evaluate App Sandbox + `NEPacketTunnelProvider` System Extension paired with a remote Multiflow aggregation server.

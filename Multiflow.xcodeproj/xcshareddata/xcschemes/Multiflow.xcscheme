@@ -16,9 +16,9 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "A10000050000000000000001"
-               BuildableName = "DualFlow.app"
-               BlueprintName = "DualFlow"
-               ReferencedContainer = "container:DualFlow.xcodeproj">
+               BuildableName = "Multiflow.app"
+               BlueprintName = "Multiflow"
+               ReferencedContainer = "container:Multiflow.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -45,9 +45,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "A10000050000000000000001"
-            BuildableName = "DualFlow.app"
-            BlueprintName = "DualFlow"
-            ReferencedContainer = "container:DualFlow.xcodeproj">
+            BuildableName = "Multiflow.app"
+            BlueprintName = "Multiflow"
+            ReferencedContainer = "container:Multiflow.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </LaunchAction>
@@ -62,9 +62,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "A10000050000000000000001"
-            BuildableName = "DualFlow.app"
-            BlueprintName = "DualFlow"
-            ReferencedContainer = "container:DualFlow.xcodeproj">
+            BuildableName = "Multiflow.app"
+            BlueprintName = "Multiflow"
+            ReferencedContainer = "container:Multiflow.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>

@@ -1,5 +1,5 @@
 import Foundation
-@testable import DualFlowCore
+@testable import MultiflowCore
 
 /// Thread-safe mock `InterfaceDataSource` supporting dynamic topology transitions in unit tests.
 public final class MockInterfaceDataSource: InterfaceDataSource, @unchecked Sendable {

@@ -7,14 +7,14 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		A10000010000000000000001 /* DualFlowApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000001 /* DualFlowApp.swift */; };
-		A10000010000000000000002 /* DualFlowCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000080000000000000001 /* DualFlowCore */; };
+		A10000010000000000000001 /* MultiflowApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000001 /* MultiflowApp.swift */; };
+		A10000010000000000000002 /* MultiflowCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000080000000000000001 /* MultiflowCore */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		A10000020000000000000001 /* DualFlowApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DualFlowApp.swift; sourceTree = "<group>"; };
-		A10000020000000000000002 /* DualFlow.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DualFlow.entitlements; sourceTree = "<group>"; };
-		A10000020000000000000003 /* DualFlow.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DualFlow.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000020000000000000001 /* MultiflowApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiflowApp.swift; sourceTree = "<group>"; };
+		A10000020000000000000002 /* Multiflow.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Multiflow.entitlements; sourceTree = "<group>"; };
+		A10000020000000000000003 /* Multiflow.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Multiflow.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -22,7 +22,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A10000010000000000000002 /* DualFlowCore in Frameworks */,
+				A10000010000000000000002 /* MultiflowCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -40,7 +40,7 @@
 		A10000040000000000000002 /* App */ = {
 			isa = PBXGroup;
 			children = (
-				A10000020000000000000001 /* DualFlowApp.swift */,
+				A10000020000000000000001 /* MultiflowApp.swift */,
 				A10000040000000000000003 /* Resources */,
 			);
 			path = App;
@@ -49,7 +49,7 @@
 		A10000040000000000000003 /* Resources */ = {
 			isa = PBXGroup;
 			children = (
-				A10000020000000000000002 /* DualFlow.entitlements */,
+				A10000020000000000000002 /* Multiflow.entitlements */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -57,7 +57,7 @@
 		A10000040000000000000004 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				A10000020000000000000003 /* DualFlow.app */,
+				A10000020000000000000003 /* Multiflow.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -65,9 +65,9 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		A10000050000000000000001 /* DualFlow */ = {
+		A10000050000000000000001 /* Multiflow */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = A10000090000000000000002 /* Build configuration list for PBXNativeTarget "DualFlow" */;
+			buildConfigurationList = A10000090000000000000002 /* Build configuration list for PBXNativeTarget "Multiflow" */;
 			buildPhases = (
 				A10000060000000000000001 /* Sources */,
 				A10000030000000000000001 /* Frameworks */,
@@ -76,12 +76,12 @@
 			);
 			dependencies = (
 			);
-			name = DualFlow;
+			name = Multiflow;
 			packageProductDependencies = (
-				A10000080000000000000001 /* DualFlowCore */,
+				A10000080000000000000001 /* MultiflowCore */,
 			);
-			productName = DualFlow;
-			productReference = A10000020000000000000003 /* DualFlow.app */;
+			productName = Multiflow;
+			productReference = A10000020000000000000003 /* Multiflow.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -94,7 +94,7 @@
 				LastSwiftUpdateCheck = 2700;
 				LastUpgradeCheck = 2700;
 			};
-			buildConfigurationList = A10000090000000000000001 /* Build configuration list for PBXProject "DualFlow" */;
+			buildConfigurationList = A10000090000000000000001 /* Build configuration list for PBXProject "Multiflow" */;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -103,14 +103,14 @@
 			);
 			mainGroup = A10000040000000000000001;
 			packageReferences = (
-				A100000A0000000000000001 /* XCLocalSwiftPackageReference "Packages/DualFlowCore" */,
+				A100000A0000000000000001 /* XCLocalSwiftPackageReference "Packages/MultiflowCore" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = A10000040000000000000004 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				A10000050000000000000001 /* DualFlow */,
+				A10000050000000000000001 /* Multiflow */,
 			);
 		};
 /* End PBXProject section */
@@ -120,23 +120,23 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A10000010000000000000001 /* DualFlowApp.swift in Sources */,
+				A10000010000000000000001 /* MultiflowApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		A100000A0000000000000001 /* XCLocalSwiftPackageReference "Packages/DualFlowCore" */ = {
+		A100000A0000000000000001 /* XCLocalSwiftPackageReference "Packages/MultiflowCore" */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = Packages/DualFlowCore;
+			relativePath = Packages/MultiflowCore;
 		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		A10000080000000000000001 /* DualFlowCore */ = {
+		A10000080000000000000001 /* MultiflowCore */ = {
 			isa = XCSwiftPackageProductDependency;
-			productName = DualFlowCore;
+			productName = MultiflowCore;
 		};
 /* End XCSwiftPackageProductDependency section */
 
@@ -184,15 +184,15 @@
 		A100000B0000000000000003 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				CODE_SIGN_ENTITLEMENTS = App/Resources/DualFlow.entitlements;
+				CODE_SIGN_ENTITLEMENTS = App/Resources/Multiflow.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = NO;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = DualFlow;
+				INFOPLIST_KEY_CFBundleDisplayName = Multiflow;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
-				PRODUCT_BUNDLE_IDENTIFIER = com.dualflow.app;
+				PRODUCT_BUNDLE_IDENTIFIER = com.multiflow.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 			};
@@ -201,15 +201,15 @@
 		A100000B0000000000000004 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				CODE_SIGN_ENTITLEMENTS = App/Resources/DualFlow.entitlements;
+				CODE_SIGN_ENTITLEMENTS = App/Resources/Multiflow.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = NO;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = DualFlow;
+				INFOPLIST_KEY_CFBundleDisplayName = Multiflow;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
-				PRODUCT_BUNDLE_IDENTIFIER = com.dualflow.app;
+				PRODUCT_BUNDLE_IDENTIFIER = com.multiflow.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 			};
@@ -218,7 +218,7 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		A10000090000000000000001 /* Build configuration list for PBXProject "DualFlow" */ = {
+		A10000090000000000000001 /* Build configuration list for PBXProject "Multiflow" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				A100000B0000000000000001 /* Debug */,
@@ -227,7 +227,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
-		A10000090000000000000002 /* Build configuration list for PBXNativeTarget "DualFlow" */ = {
+		A10000090000000000000002 /* Build configuration list for PBXNativeTarget "Multiflow" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				A100000B0000000000000003 /* Debug */,

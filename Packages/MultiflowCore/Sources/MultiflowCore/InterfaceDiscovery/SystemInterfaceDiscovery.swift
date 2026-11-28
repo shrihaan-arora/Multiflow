@@ -19,7 +19,7 @@ public final class SystemInterfaceDiscovery: InterfaceDataSource, @unchecked Sen
         var gatewaysByBSD: [String: (ipv4: String?, ipv6: String?)] = [:]
     }
 
-    private let monitorQueue = DispatchQueue(label: "com.dualflow.pathmonitor", qos: .utility)
+    private let monitorQueue = DispatchQueue(label: "com.multiflow.pathmonitor", qos: .utility)
     private let lock = NSLock()
     private var latestPathSnapshot = PathSnapshot()
     private var pathMonitor: NWPathMonitor?
@@ -246,7 +246,7 @@ public final class SystemInterfaceDiscovery: InterfaceDataSource, @unchecked Sen
 
     private static func readDynamicStoreMetadata() -> DynamicStoreMetadata {
         var meta = DynamicStoreMetadata()
-        guard let store = SCDynamicStoreCreate(nil, "com.dualflow.discovery" as CFString, nil, nil) else {
+        guard let store = SCDynamicStoreCreate(nil, "com.multiflow.discovery" as CFString, nil, nil) else {
             return meta
         }
 

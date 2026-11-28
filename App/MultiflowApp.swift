@@ -1,10 +1,10 @@
 import SwiftUI
-import DualFlowCore
+import MultiflowCore
 
 @main
-struct DualFlowApp: App {
+struct MultiflowApp: App {
     var body: some Scene {
-        WindowGroup("DualFlow") {
+        WindowGroup("Multiflow") {
             ContentView()
                 .frame(minWidth: 760, minHeight: 520)
         }
@@ -20,7 +20,7 @@ private struct ContentView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("DualFlow")
+                    Text("Multiflow")
                         .font(.largeTitle.bold())
                     Text("Milestone 1 Foundation — Native Interface & Route Discovery")
                         .font(.subheadline)

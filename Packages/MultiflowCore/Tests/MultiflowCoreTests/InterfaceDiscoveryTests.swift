@@ -1,5 +1,5 @@
 import XCTest
-@testable import DualFlowCore
+@testable import MultiflowCore
 
 final class InterfaceDiscoveryTests: XCTestCase {
     func testDynamicClassificationWithoutHardcodedNames() async throws {

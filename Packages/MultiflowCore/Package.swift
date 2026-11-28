@@ -2,19 +2,19 @@
 import PackageDescription
 
 let package = Package(
-    name: "DualFlowCore",
+    name: "MultiflowCore",
     platforms: [
         .macOS(.v15)
     ],
     products: [
         .library(
-            name: "DualFlowCore",
-            targets: ["DualFlowCore"]
+            name: "MultiflowCore",
+            targets: ["MultiflowCore"]
         )
     ],
     targets: [
         .target(
-            name: "DualFlowCore",
+            name: "MultiflowCore",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ],
@@ -26,8 +26,8 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "DualFlowCoreTests",
-            dependencies: ["DualFlowCore"],
+            name: "MultiflowCoreTests",
+            dependencies: ["MultiflowCore"],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]

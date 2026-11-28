@@ -1,6 +1,6 @@
 import XCTest
 import Darwin
-@testable import DualFlowCore
+@testable import MultiflowCore
 
 final class RoutingManagerTests: XCTestCase {
     func testIdentifiesPrimaryDefaultAndScopedRoutes() async throws {
