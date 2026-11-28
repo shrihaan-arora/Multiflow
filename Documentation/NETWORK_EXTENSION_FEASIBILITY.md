@@ -71,3 +71,30 @@ System-wide traffic interception must **not** be activated until all three prere
 1. Keepalives miss `N` intervals across all active uplinks -> mark relay unreachable.
 2. Under Fail-Open default: stop claiming default route cleanly, notify UI (`Relay Unreachable — Reverted to Standard Routing`), retain Keychain credentials, and stop consuming metered USB cellular bytes.
 3. Upon user-triggered reconnect (or unmetered network restoration), re-run Ed25519 + X25519 + PSK handshake before restoring `NEPacketTunnelNetworkSettings`.
+
+---
+
+## 5. Concrete Phase 2 Implementation Design (Milestone 16.4 Blueprint — Not Yet Activated)
+
+### 5.1 Bundle Layout & Target Boundaries
+```text
+Multiflow.app (Unsandboxed Host UI + OSSystemExtensionManager)
+ └── Contents/
+      └── Library/SystemExtensions/
+           └── com.multiflow.packet-tunnel.systemextension
+                ├── PacketTunnelProvider.swift (NEPacketTunnelProvider subclass)
+                ├── Imports MultiflowTransport (ChaCha20-Poly1305, ReplayWindow, TransportPathScheduler)
+                └── Shared Keychain Access Group ("<TEAMID>.com.multiflow.shared")
+```
+
+### 5.2 Start / Packet Loop / Stop Lifecycle
+1. **`startTunnel(options:completionHandler:)`:**
+   - Reads pinned relay public key + remote endpoint `(host, port)` from IPC configuration and loads PSK from shared macOS Keychain (`RelayCredentialStore`, never CLI or AppDefaults).
+   - Discovers active physical Wi-Fi (`en*`) and opt-in iPhone USB (`en*`) `NWInterface` handles; refuses metered link usage unless `allowMeteredPaths == true` was explicitly consented in the UI.
+   - Binds independent `InterfacePinnedUDPPath` channels, completes Ed25519 + X25519 + PSK handshake **before** installing `NEPacketTunnelNetworkSettings`, and calls `setTunnelNetworkSettings(...)` with `mtu = 1280` and explicit `excludedRoutes` (`relayIP/32`, RFC1918 LANs, link-local).
+   - Starts `packetFlow.readPacketObjects()` loop wrapping raw IPv4/IPv6 packets into encrypted v2 `DATA` frames via `TransportPathScheduler`.
+2. **`sleep(completionHandler:)` / `wake()` & Interface Churn:**
+   - Observes `NWPathMonitor` inside the extension; when Wi-Fi or iPhone USB disappears, immediately marks that `TransportPathLink` `.disconnected` (zero retry stalling), notifies host UI via XPC provider message, and keeps healthy surviving uplink active. When links restore, probes and enters `.recovering` cautious ramp.
+3. **`stopTunnel(with:completionHandler:)`:**
+   - Sends authenticated `.closeSession` control frame, cancels all UDP connections, removes tunnel network settings cleanly so macOS default route & campus DNS revert instantaneously, and zeroizes session keys in memory.
+4. **Activation Policy:** Remains unbuilt/inactive until Milestone 15 passes physical validation across College Wi-Fi + iPhone USB-C Personal Hotspot + Ubuntu 24.04 `multiflow-relay`.

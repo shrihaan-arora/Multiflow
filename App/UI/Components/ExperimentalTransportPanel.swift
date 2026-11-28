@@ -70,13 +70,13 @@ public struct ExperimentalTransportPanel: View {
                         )
                     }
 
-                    // Row 2: Loss, Reordering, Reassembly Delay, Replay Defense & Recovery
+                    // Row 2: Transient Drops, Recovered Frames, Application Loss, Reassembly Delay & Recovery
                     HStack(spacing: MultiflowTheme.Spacing.sm) {
                         statTile("Session State", metrics.sessionState.label, MultiflowTheme.Colors.cyanAccent)
                         statTile("Recovery State", metrics.recoveryState, MultiflowTheme.Colors.warningAmber)
                         statTile("Frames (Sent / Rx)", "\(metrics.totalFramesSent) / \(metrics.totalFramesReceived)", .primary)
-                        statTile("Loss / Replay Rej", "\(metrics.totalFramesDropped) / \(metrics.replayFramesRejected)", metrics.totalFramesDropped > 0 ? MultiflowTheme.Colors.warningAmber : .secondary)
-                        statTile("Reassembly Buf / Delay", String(format: "%d / %.1f ms", metrics.reassemblyBufferOccupancy, metrics.reassemblyDelayMilliseconds), MultiflowTheme.Colors.violetAccent)
+                        statTile("Transient Drop / Recov", "\(metrics.totalFramesDropped) / \(metrics.recoveredFrames)", metrics.totalFramesDropped > 0 ? MultiflowTheme.Colors.warningAmber : .secondary)
+                        statTile("App Loss / Reassembly", String(format: "%.1f%% / %.1f ms", metrics.applicationLossRatio * 100.0, metrics.reassemblyDelayMilliseconds), metrics.applicationLossRatio == 0 ? MultiflowTheme.Colors.healthyGreen : MultiflowTheme.Colors.criticalRed)
                     }
 
                     // Active Transport Paths Breakdown
@@ -194,7 +194,7 @@ public struct ExperimentalTransportPanel: View {
                                     .font(.caption.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(MultiflowTheme.Colors.cyanAccent)
                                     .frame(width: 110, alignment: .trailing)
-                                Text(String(format: "loss %.1f%% | cpu %.1fms", item.lossRatio * 100.0, item.cpuTimeMilliseconds))
+                                Text(String(format: "appLoss %.1f%% | drop %.1f%% | cpu %.1fms", item.applicationLossRatio * 100.0, item.lossRatio * 100.0, item.cpuTimeMilliseconds))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                 Spacer()

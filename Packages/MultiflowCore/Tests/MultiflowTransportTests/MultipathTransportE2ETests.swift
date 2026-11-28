@@ -155,7 +155,7 @@ final class MultipathTransportE2ETests: XCTestCase {
         for item in results {
             XCTAssertTrue(item.verifiedByteForByteMatch, "Payload mismatch in \(item.scenarioName)")
             XCTAssertTrue(item.isSimulated)
-            print(String(format: "• %@ (x%d): mean=%.1fms p95=%.1fms meanAgg=%.0f KB/s medAgg=%.0f KB/s loss=%.1f%% cpu=%.2fms rss=%lluKB",
+            print(String(format: "• %@ (x%d): mean=%.1fms p95=%.1fms meanAgg=%.0f KB/s medAgg=%.0f KB/s transientDrop=%.1f%% appLoss=%.1f%% recovered=%llu cpu=%.2fms rss=%lluKB",
                          item.scenarioName,
                          item.iterations,
                          item.completionTimeMilliseconds,
@@ -163,6 +163,8 @@ final class MultipathTransportE2ETests: XCTestCase {
                          item.aggregateSimulatedThroughputBytesPerSecond / 1024.0,
                          item.medianSimulatedThroughputBytesPerSecond / 1024.0,
                          item.lossRatio * 100.0,
+                         item.applicationLossRatio * 100.0,
+                         item.recoveredFrames,
                          item.cpuTimeMilliseconds,
                          item.peakMemoryKilobytes))
         }
