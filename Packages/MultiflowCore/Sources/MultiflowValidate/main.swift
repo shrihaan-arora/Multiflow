@@ -152,12 +152,23 @@ struct MultiflowValidateCLI {
         }
 
         if let storeAccount = parseArg("--store-psk-keychain", args: args) {
-            guard let filePath = parseArg("--psk-file", args: args) else {
-                print("Usage: multiflow-validate --store-psk-keychain <account> --psk-file <0600-file>")
+            let useStdin = args.contains("--psk-stdin")
+            let filePath = parseArg("--psk-file", args: args)
+            guard useStdin || filePath != nil else {
+                print("Usage: multiflow-validate --store-psk-keychain <account> (--psk-stdin | --psk-file <0600-file>)")
                 exit(2)
             }
             do {
-                let psk = try RelayCredentialStore.loadHexSecretFromProtectedFile(atPath: filePath)
+                let psk: Data
+                if useStdin {
+                    let rawData = FileHandle.standardInput.readDataToEndOfFile()
+                    let rawString = String(decoding: rawData, as: UTF8.self)
+                    psk = try RelayCredentialStore.parseHexPSK(from: rawString)
+                } else if let filePath {
+                    psk = try RelayCredentialStore.loadHexSecretFromProtectedFile(atPath: filePath)
+                } else {
+                    exit(2)
+                }
                 try RelayCredentialStore.savePSK(psk, account: storeAccount)
                 print("Stored relay PSK securely in macOS Keychain under account '\(storeAccount)'.")
                 return

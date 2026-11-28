@@ -226,6 +226,14 @@ final class SecurityAndReliabilityTests: XCTestCase {
         XCTAssertTrue(simulatedScenarios.allSatisfy { $0.status == .pass })
     }
 
+    func testParseHexPSKAcceptsTrimmedHexAndRejectsMalformedInput() throws {
+        let parsed = try RelayCredentialStore.parseHexPSK(from: "  01020304abcdef  \n")
+        XCTAssertEqual(parsed, Data([0x01, 0x02, 0x03, 0x04, 0xab, 0xcd, 0xef]))
+        XCTAssertThrowsError(try RelayCredentialStore.parseHexPSK(from: "   \n"))
+        XCTAssertThrowsError(try RelayCredentialStore.parseHexPSK(from: "123"))
+        XCTAssertThrowsError(try RelayCredentialStore.parseHexPSK(from: "zzzz"))
+    }
+
     func testSchedulerSuppressesUltraSlowSluggishPathWhileFastPathHasHeadroom() {
         var scheduler = TransportPathScheduler()
         let config = TransportConfiguration(

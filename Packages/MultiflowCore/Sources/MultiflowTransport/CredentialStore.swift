@@ -123,6 +123,18 @@ public enum RelayCredentialStore {
         return decoded
     }
 
+    /// Parses trimmed hex-encoded PSK bytes supplied via stdin or protected file without touching disk.
+    public static func parseHexPSK(from rawString: String) throws -> Data {
+        let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CredentialStoreError.emptyCredential
+        }
+        guard let decoded = RealMultipathValidator.decodeHex(trimmed), !decoded.isEmpty else {
+            throw CredentialStoreError.invalidHexFormat
+        }
+        return decoded
+    }
+
     /// Computes a non-secret 16-hex-char SHA-256 fingerprint for display/logging verification without revealing secrets.
     public static func publicFingerprintHex(for publicKeyData: Data) -> String {
         let digest = SHA256.hash(data: publicKeyData)
