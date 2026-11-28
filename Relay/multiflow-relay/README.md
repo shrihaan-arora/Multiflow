@@ -1,29 +1,38 @@
-# Multiflow Remote Relay (`multiflow-relay`)
+# Multiflow Remote Relay (`multiflow-relay`) — Milestone 11 Production Guide
 
-Standalone, authenticated UDP multipath relay written in Rust for Linux deployment (Ubuntu / Debian / Alpine) and local macOS cross-language testing.
+Standalone, authenticated UDP multipath relay written in Rust for Linux (`Ubuntu Server 24.04 LTS` `x86_64` and `arm64`) and macOS cross-language interoperability testing.
 
-## 1. Security Features
-- **Relay Identity Authentication:** Ed25519 identity signature over the full handshake transcript (`Multiflow-Relay-Auth-v2`) prevents MITM substitution; clients pin the relay's 32-byte public key.
-- **Key Exchange & Forward Secrecy:** Ephemeral X25519 + transcript-bound HKDF-SHA256 (`Multiflow-v2-C2R-Key`, `Multiflow-v2-R2C-Key`, deterministic 4-byte nonce salts, plus HMAC-SHA256 key confirmation).
-- **Optional Mutual Authentication & DoS Defense:** Supports required Pre-Shared Key (`psk_hex` + `require_psk: true`), allowed client Ed25519 identity keys (`allowed_client_pubkeys_hex`), timestamp skew checks (`handshake_skew_seconds`), non-reusable client nonces, and per-IP handshake rate limiting (`max_handshakes_per_ip_per_minute`).
-- **Frame Protection:** Every frame is bounded (`<= 1380` bytes), verified with ChaCha20-Poly1305 AEAD (`40-byte` header AAD) and filtered through a 2048-bit sliding replay window before touching session or reassembly memory.
-- **Bounded Resources:** Enforces `max_active_sessions`, `max_reorder_window_frames`, `max_buffered_bytes_per_session`, and automatic idle session cleanup.
+## 1. Security & Provisioning Architecture
 
-## 2. Linux Build Instructions
+- **Relay Identity Authentication:** Ed25519 identity signature (`Multiflow-Relay-Auth-v2`) bound to handshake transcript; clients pin the relay public key (`relay_identity_public_key_hex`) and verify its SHA-256 fingerprint (`relay_fingerprint`).
+- **Key Exchange & Forward Secrecy:** Ephemeral X25519 + transcript-bound `HKDF-SHA256` (`C2R`/`R2C` `ChaCha20-Poly1305` keys + salts + `HMAC-SHA256` confirmation).
+- **Owner-Only Secret Provisioning (`0600`):**
+  - **No CLI PSKs:** Passing secrets on the command line (`--psk-hex`) is explicitly forbidden so credentials never leak into shell history or `ps` output.
+  - `multiflow-relay keygen --out-dir /etc/multiflow` writes `identity.key` (`0600`), `psk.key` (`0600`), and `relay.json` (`0600`) without printing raw private keys or PSKs to stdout.
+  - On macOS, clients store PSKs in **macOS Keychain** (`RelayCredentialStore`) via `multiflow-validate --store-psk-keychain <profile> --psk-file <0600-file>` or the Settings UI.
+- **Anti-DoS & Resource Limits:** Timestamp skew (`±300s`), non-reusable client nonces, 2048-bit `ReplayWindow`, per-IP handshake rate limiting, `max_active_sessions`, byte/frame-capped `ReassemblyBuffer`, graceful `SIGINT`/`SIGTERM` teardown, and RSS/CPU metrics.
+
+## 2. Linux Target Compatibility & Build Automation
+
+- **Supported Targets:** Ubuntu Server 24.04 LTS (`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`) or container runtime via [Dockerfile](Dockerfile) and [GitHub Actions CI](../../.github/workflows/linux-relay-ci.yml).
+- **Build Dependencies on Ubuntu 24.04:** `build-essential`, `pkg-config`, Rust stable toolchain (uses pure RustCrypto + `libc`; zero OpenSSL system dependency).
 
 ```bash
-# On Ubuntu/Debian Linux (ARM64 or x86_64):
 sudo apt update && sudo apt install -y build-essential pkg-config curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 
 cd /path/to/Multiflow/Relay/multiflow-relay
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 sudo install -m 0755 target/release/multiflow-relay /usr/local/bin/multiflow-relay
 ```
 
-## 3. Generate Keys & Configuration
+> **macOS vs Linux Note:** Building `cargo build --release` on macOS produces a Mach-O macOS binary (`aarch64-apple-darwin`), NOT a Linux ELF executable. Use the Linux host build above, Docker (`Dockerfile`), or GitHub Actions (`linux-relay-ci.yml`) to produce verified Linux ELF releases.
+
+## 3. Secure Provisioning, Firewall & Explicit Exposure
+
+`multiflow-relay` defaults `bind_address` to `127.0.0.1:5895`. **Operators must explicitly opt in** before exposing UDP port `5895` publicly:
 
 ```bash
 sudo useradd --system --home-dir /etc/multiflow --shell /usr/sbin/nologin multiflow || true
@@ -31,27 +40,21 @@ sudo mkdir -p /etc/multiflow
 sudo multiflow-relay keygen --out-dir /etc/multiflow
 sudo chown -R multiflow:multiflow /etc/multiflow
 sudo chmod 0700 /etc/multiflow
-sudo chmod 0600 /etc/multiflow/relay.json
-```
 
-Copy `relay_identity_public_key_hex` and `psk_hex` into the macOS client's experimental relay configuration.
+# Explicitly set bind_address to "0.0.0.0:5895" and verify require_psk: true
+sudoedit /etc/multiflow/relay.json
 
-## 4. Firewall & Abuse Prevention (Required Before Public Exposure)
-
-1. Allow only the relay UDP port (`5895/udp` by default):
-   ```bash
-   sudo ufw allow 5895/udp
-   # Optional nftables UDP rate-limiting on port 5895:
-   # udp dport 5895 limit rate 5000/second accept
-   ```
-2. Keep `"require_psk": true` and configure `"allowed_client_pubkeys_hex"` before binding to a public IP (`0.0.0.0:5895`).
-3. Leave SSH locked down (`ufw allow ssh` or key-only auth) and run `multiflow-relay` under the hardened `systemd` unit in `deploy/multiflow-relay.service`.
-
-## 5. Systemd Deployment
-
-```bash
+# Firewall: expose ONLY UDP/5895 (+ SSH)
+sudo ufw allow 5895/udp
 sudo cp deploy/multiflow-relay.service /etc/systemd/system/multiflow-relay.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now multiflow-relay
-sudo journalctl -u multiflow-relay -f
 ```
+
+Copy `psk.key` over encrypted SCP/SSH (`chmod 0600`) to your Mac, store it into Keychain (`multiflow-validate --store-psk-keychain my-vps --psk-file ~/psk.key && rm -P ~/psk.key`), and note `relay_identity_public_key_hex` + `relay_fingerprint`.
+
+## 4. Operations: Upgrade, Rollback & Key Rotation
+
+- **Upgrade:** Keep previous binary at `/usr/local/bin/multiflow-relay.prev`, install new release binary, `sudo systemctl restart multiflow-relay`, verify `journalctl -u multiflow-relay -n 20` shows `relay_listening`.
+- **Rollback:** `sudo cp /usr/local/bin/multiflow-relay.prev /usr/local/bin/multiflow-relay && sudo systemctl restart multiflow-relay`.
+- **Key Rotation:** Back up `/etc/multiflow`, run `sudo multiflow-relay keygen --out-dir /etc/multiflow.next`, install new keys atomically, update macOS client Keychain & pinned public key, and `sudo systemctl restart multiflow-relay`.

@@ -1,7 +1,7 @@
 {
-  "bind_address": "0.0.0.0:5895",
-  "identity_key_hex": "REPLACE_WITH_KEYGEN_32_BYTE_SEED_HEX",
-  "psk_hex": "REPLACE_WITH_KEYGEN_32_BYTE_PSK_HEX",
+  "bind_address": "127.0.0.1:5895",
+  "identity_key_file": "/etc/multiflow/identity.key",
+  "psk_file": "/etc/multiflow/psk.key",
   "require_psk": true,
   "require_client_signature": false,
   "allowed_client_pubkeys_hex": [],

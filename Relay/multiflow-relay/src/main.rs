@@ -18,13 +18,23 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct RelayConfig {
     bind_address: String,
+    identity_key_file: Option<String>,
+    psk_file: Option<String>,
     identity_key_hex: Option<String>,
     psk_hex: Option<String>,
     require_psk: bool,
@@ -44,6 +54,8 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             bind_address: "127.0.0.1:5895".to_string(),
+            identity_key_file: None,
+            psk_file: None,
             identity_key_hex: None,
             psk_hex: None,
             require_psk: false,
@@ -452,6 +464,50 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+fn write_protected_file(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(contents.as_bytes()).map_err(|e| e.to_string())?;
+    let perms = fs::Permissions::from_mode(0o600);
+    fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn read_protected_hex_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    let mode = meta.permissions().mode();
+    if (mode & 0o077) != 0 {
+        return Err(format!(
+            "refusing to load {}: insecure file permissions {:04o}; run chmod 600",
+            path.display(),
+            mode & 0o777
+        ));
+    }
+    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    decode_hex(&raw)
+}
+
+fn current_process_resource_usage() -> (u64, u64) {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    if rc != 0 {
+        return (0, 0);
+    }
+    let cpu_ms = ((usage.ru_utime.tv_sec as u64 + usage.ru_stime.tv_sec as u64) * 1000)
+        + ((usage.ru_utime.tv_usec as u64 + usage.ru_stime.tv_usec as u64) / 1000);
+    #[cfg(target_os = "macos")]
+    let rss_kb = (usage.ru_maxrss as u64) / 1024;
+    #[cfg(not(target_os = "macos"))]
+    let rss_kb = usage.ru_maxrss as u64;
+    (rss_kb, cpu_ms)
+}
+
 fn run_keygen(out_dir: Option<PathBuf>) -> Result<(), String> {
     let mut seed = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut seed);
@@ -461,38 +517,42 @@ fn run_keygen(out_dir: Option<PathBuf>) -> Result<(), String> {
     let mut psk = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut psk);
 
+    let dir = out_dir.unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+
+    let identity_path = dir.join("identity.key");
+    let psk_path = dir.join("psk.key");
+    let cfg_path = dir.join("relay.json");
+
+    write_protected_file(&identity_path, &encode_hex(&seed))?;
+    write_protected_file(&psk_path, &encode_hex(&psk))?;
+
     let cfg = RelayConfig {
-        bind_address: "0.0.0.0:5895".to_string(),
-        identity_key_hex: Some(encode_hex(&seed)),
-        psk_hex: Some(encode_hex(&psk)),
+        bind_address: "127.0.0.1:5895".to_string(),
+        identity_key_file: Some(identity_path.display().to_string()),
+        psk_file: Some(psk_path.display().to_string()),
+        identity_key_hex: None,
+        psk_hex: None,
         require_psk: true,
         ..RelayConfig::default()
     };
 
-    let info = serde_json::json!({
-        "relay_identity_public_key_hex": encode_hex(&pub_bytes),
-        "relay_fingerprint": fingerprint_hex(&pub_bytes),
-        "psk_hex": encode_hex(&psk),
-    });
+    let cfg_json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    write_protected_file(&cfg_path, &cfg_json)?;
 
-    if let Some(dir) = out_dir {
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let cfg_path = dir.join("relay.json");
-        let cfg_json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-        fs::write(&cfg_path, cfg_json).map_err(|e| e.to_string())?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "config_written": cfg_path.display().to_string(),
-                "relay_identity_public_key_hex": encode_hex(&pub_bytes),
-                "relay_fingerprint": fingerprint_hex(&pub_bytes),
-                "psk_hex": encode_hex(&psk),
-            }))
-            .unwrap()
-        );
-    } else {
-        println!("{}", serde_json::to_string_pretty(&info).unwrap());
-    }
+    // Print ONLY non-secret public metadata and paths (never print PSK or private seed to stdout!)
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "config_written": cfg_path.display().to_string(),
+            "identity_key_file": identity_path.display().to_string(),
+            "psk_file": psk_path.display().to_string(),
+            "relay_identity_public_key_hex": encode_hex(&pub_bytes),
+            "relay_fingerprint": fingerprint_hex(&pub_bytes),
+        }))
+        .unwrap()
+    );
     Ok(())
 }
 
@@ -516,6 +576,11 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--psk-hex" || a.starts_with("--psk-hex=")) {
+        eprintln!("SECURITY ERROR: --psk-hex has been removed. Configure `psk_file` (0600) or pass `--psk-file <path>`.");
+        std::process::exit(2);
+    }
+
     let mut config = RelayConfig::default();
     let mut i = 1;
     while i < args.len() {
@@ -530,8 +595,12 @@ fn main() {
                 config.bind_address = args[i + 1].clone();
                 i += 2;
             }
-            "--psk-hex" if i + 1 < args.len() => {
-                config.psk_hex = Some(args[i + 1].clone());
+            "--identity-key-file" if i + 1 < args.len() => {
+                config.identity_key_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--psk-file" if i + 1 < args.len() => {
+                config.psk_file = Some(args[i + 1].clone());
                 config.require_psk = true;
                 i += 2;
             }
@@ -549,7 +618,16 @@ fn main() {
         }
     }
 
-    let signing_key = if let Some(hex_seed) = &config.identity_key_hex {
+    unsafe {
+        libc::signal(libc::SIGINT, handle_signal as *const () as usize);
+        libc::signal(libc::SIGTERM, handle_signal as *const () as usize);
+    }
+
+    let signing_key = if let Some(key_file) = &config.identity_key_file {
+        let bytes = read_protected_hex_file(Path::new(key_file)).expect("failed loading identity_key_file");
+        let arr: [u8; 32] = bytes.try_into().expect("identity key must be 32 bytes");
+        SigningKey::from_bytes(&arr)
+    } else if let Some(hex_seed) = &config.identity_key_hex {
         let bytes = decode_hex(hex_seed).expect("invalid identity_key_hex");
         let arr: [u8; 32] = bytes.try_into().expect("identity_key_hex must be 32 bytes");
         SigningKey::from_bytes(&arr)
@@ -559,10 +637,11 @@ fn main() {
         SigningKey::from_bytes(&seed)
     };
 
-    let psk = config
-        .psk_hex
-        .as_ref()
-        .map(|h| decode_hex(h).expect("invalid psk_hex"));
+    let psk = if let Some(psk_path) = &config.psk_file {
+        Some(read_protected_hex_file(Path::new(psk_path)).expect("failed loading psk_file"))
+    } else {
+        config.psk_hex.as_ref().map(|h| decode_hex(h).expect("invalid psk_hex"))
+    };
 
     let mut server = RelayServer::new(config.clone(), signing_key, psk).expect("failed to init server");
     let socket = UdpSocket::bind(&config.bind_address).expect("failed to bind UDP relay port");
@@ -586,7 +665,7 @@ fn main() {
     let mut last_metrics = Instant::now();
     let metrics_period = Duration::from_secs(config.metrics_interval_seconds.max(1));
 
-    loop {
+    while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
         match socket.recv_from(&mut buf) {
             Ok((len, peer)) => {
                 if len <= MAX_TARGET_DATAGRAM_BYTES {
@@ -597,7 +676,8 @@ fn main() {
             }
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut => {}
+                    || err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => {
                 server.log_json("socket_error", serde_json::json!({ "error": err.to_string() }));
             }
@@ -607,15 +687,30 @@ fn main() {
         server.maintenance_tick(now);
         if now.saturating_duration_since(last_metrics) >= metrics_period {
             last_metrics = now;
+            let (rss_kb, cpu_ms) = current_process_resource_usage();
             server.log_json(
                 "relay_metrics",
                 serde_json::json!({
                     "active_sessions": server.sessions.len(),
                     "rejected_handshakes": server.total_rejected_handshakes,
+                    "max_rss_kb": rss_kb,
+                    "cpu_time_ms": cpu_ms,
                 }),
             );
         }
     }
+
+    let (rss_kb, cpu_ms) = current_process_resource_usage();
+    let active_at_shutdown = server.sessions.len();
+    server.sessions.clear();
+    server.log_json(
+        "relay_shutting_down",
+        serde_json::json!({
+            "cleared_sessions": active_at_shutdown,
+            "max_rss_kb": rss_kb,
+            "cpu_time_ms": cpu_ms,
+        }),
+    );
 }
 
 #[cfg(test)]
@@ -663,5 +758,58 @@ mod tests {
         let mut buf = ReassemblyBuffer::new(32, 65536, 100);
         let emitted = buf.insert(dec_hdr, pt, Instant::now());
         assert_eq!(emitted, vec![b"hello linux relay".to_vec()]);
+    }
+
+    #[test]
+    fn test_protected_secret_file_permissions() {
+        let dir = env::temp_dir().join(format!("mf-rust-perm-test-{}", unix_now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let good_path = dir.join("good.key");
+        write_protected_file(&good_path, "0011223344556677").unwrap();
+        assert_eq!(
+            read_protected_hex_file(&good_path).unwrap(),
+            vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]
+        );
+
+        let weak_path = dir.join("weak.key");
+        fs::write(&weak_path, "00112233").unwrap();
+        fs::set_permissions(&weak_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_protected_hex_file(&weak_path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_relay_rate_limit_and_psk_rejection() {
+        let mut cfg = RelayConfig::default();
+        cfg.require_psk = true;
+        cfg.max_handshakes_per_ip_per_minute = 2;
+        let signing = SigningKey::from_bytes(&[0x55u8; 32]);
+        let mut srv = RelayServer::new(cfg, signing, Some(vec![0x99u8; 32])).unwrap();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+        let bad_init = vec![0u8; 192];
+        let hdr = FrameHeader {
+            magic: MAGIC,
+            version: VERSION,
+            frame_type: FrameType::HandshakeInit,
+            flags: 0,
+            path_id: 1,
+            fragment_index: 0,
+            fragment_count: 1,
+            session_id: 42,
+            packet_sequence: 1,
+            stream_sequence: 0,
+            message_id: 0,
+            payload_length: 192,
+            reserved: 0,
+        };
+        let wire = encode_unencrypted_handshake(&hdr, &bad_init).unwrap();
+
+        // First two malformed/unauthenticated attempts return signed rejection Ack (status 4 InvalidPsk)
+        assert!(srv.handle_datagram(&wire, peer).is_some());
+        assert!(srv.handle_datagram(&wire, peer).is_some());
+        // Third attempt within 60s hits per-IP rate limit and is dropped silently
+        assert!(srv.handle_datagram(&wire, peer).is_none());
+        assert_eq!(srv.total_rejected_handshakes, 3);
     }
 }

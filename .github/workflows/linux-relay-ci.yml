@@ -1,0 +1,26 @@
+name: Linux Relay Build & Verification
+
+on:
+  push:
+    paths:
+      - 'Relay/multiflow-relay/**'
+  pull_request:
+    paths:
+      - 'Relay/multiflow-relay/**'
+  workflow_dispatch:
+
+jobs:
+  build-and-test-ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit tests & build Linux release binary
+        working-directory: Relay/multiflow-relay
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+          ./target/release/multiflow-relay keygen --out-dir /tmp/mf-ci-keys
+          test -f /tmp/mf-ci-keys/identity.key
+          test -f /tmp/mf-ci-keys/psk.key
+          stat -c '%a' /tmp/mf-ci-keys/psk.key | grep -q '^600$'

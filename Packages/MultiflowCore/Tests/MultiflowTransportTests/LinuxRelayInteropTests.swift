@@ -2,10 +2,11 @@ import XCTest
 import CryptoKit
 @testable import MultiflowTransport
 
-/// Cross-language live UDP wire interoperability test launching the real compiled Rust `multiflow-relay`
-/// executable as a separate OS process, performing `keygen`, authenticating with pinned Ed25519 + PSK,
-/// transferring a fragmented 24 KB payload across two independent `InterfacePinnedUDPPath` sockets on `lo0`,
-/// and verifying structured JSON logs from the relay process confirm byte-for-byte reassembly.
+/// Cross-language live UDP wire interoperability test launching the compiled `multiflow-relay`
+/// executable as a separate OS process, loading owner-only (`0600`) PSK credentials via
+/// `RelayCredentialStore`, exercising macOS Keychain storage, authenticating with pinned Ed25519 + PSK,
+/// transferring a fragmented 24 KB payload across two `InterfacePinnedUDPPath` sockets on `lo0`,
+/// and verifying structured JSON logs confirm exact reconstruction and forged-credential rejection.
 final class LinuxRelayInteropTests: XCTestCase {
     func testSwiftClientInteroperatesWithRealRustRelayProcessOverUDP() async throws {
         guard let relayBinaryURL = Self.locateRelayBinary() else {
@@ -16,7 +17,7 @@ final class LinuxRelayInteropTests: XCTestCase {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // 1. Run `multiflow-relay keygen --out-dir <tempDir>` to provision Ed25519 identity + PSK
+        // 1. Run `multiflow-relay keygen --out-dir <tempDir>` -> writes 0600 secret files without printing PSK to stdout
         let keygenProc = Process()
         keygenProc.executableURL = relayBinaryURL
         keygenProc.arguments = ["keygen", "--out-dir", tempDir.path]
@@ -27,13 +28,31 @@ final class LinuxRelayInteropTests: XCTestCase {
         XCTAssertEqual(keygenProc.terminationStatus, 0)
 
         let keygenData = keygenPipe.fileHandleForReading.readDataToEndOfFile()
+        let keygenString = String(decoding: keygenData, as: UTF8.self)
         let keygenObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: keygenData) as? [String: Any])
         let pubHex = try XCTUnwrap(keygenObj["relay_identity_public_key_hex"] as? String)
-        let pskHex = try XCTUnwrap(keygenObj["psk_hex"] as? String)
+        let pskFilePath = try XCTUnwrap(keygenObj["psk_file"] as? String)
         let cfgPath = try XCTUnwrap(keygenObj["config_written"] as? String)
 
+        // Confirm stdout NEVER printed private keys or raw PSK fields
+        XCTAssertNil(keygenObj["psk_hex"])
+        XCTAssertFalse(keygenString.contains("identity_key_hex"))
+
         let pinnedRelayPub = try XCTUnwrap(RealMultipathValidator.decodeHex(pubHex))
-        let pskData = try XCTUnwrap(RealMultipathValidator.decodeHex(pskHex))
+        let pskData = try RelayCredentialStore.loadHexSecretFromProtectedFile(atPath: pskFilePath)
+
+        // Exercise macOS Keychain save -> load -> delete lifecycle safely with test account
+        let testKeychainAccount = "multiflow-test-\(UUID().uuidString)"
+        try RelayCredentialStore.savePSK(pskData, account: testKeychainAccount)
+        defer { try? RelayCredentialStore.deletePSK(account: testKeychainAccount) }
+        let loadedFromKeychain = try RelayCredentialStore.loadPSK(account: testKeychainAccount)
+        XCTAssertEqual(loadedFromKeychain, pskData)
+
+        // Verify weak file permissions (0644) are refused by CredentialStore
+        let insecureFile = tempDir.appendingPathComponent("weak.key")
+        try "0102030405060708".write(to: insecureFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: insecureFile.path)
+        XCTAssertThrowsError(try RelayCredentialStore.loadHexSecretFromProtectedFile(atPath: insecureFile.path))
 
         // 2. Start `multiflow-relay serve --config <cfg> --bind 127.0.0.1:0`
         let serverProc = Process()
@@ -51,7 +70,6 @@ final class LinuxRelayInteropTests: XCTestCase {
             }
         }
 
-        // Wait for `relay_listening` JSON log line containing ephemeral OS-assigned port
         let logCollector = LineLogCollector(handle: stdoutPipe.fileHandleForReading)
         let listeningLine = try await logCollector.waitForEvent("relay_listening", timeoutSeconds: 5.0)
         let details = try XCTUnwrap(listeningLine["details"] as? [String: Any])
@@ -59,14 +77,14 @@ final class LinuxRelayInteropTests: XCTestCase {
         let portString = try XCTUnwrap(bindStr.split(separator: ":").last.map(String.init))
         let port = try XCTUnwrap(UInt16(portString))
 
-        // 3. Connect Swift client over TWO real OS UDP sockets (`lo0`) to the external Rust relay process
+        // 3. Connect Swift client over TWO real OS UDP sockets (`lo0`) to the external relay process
         let config = TransportConfiguration(
             mode: .remoteRelayUDP,
             schedulingMode: .latencyWeightedAggregate,
             maxPayloadPerFrame: 1000,
             relayIdentityPublicKey: pinnedRelayPub,
             requireRelayAuthentication: true,
-            preSharedKey: pskData,
+            preSharedKey: loadedFromKeychain,
             allowMeteredPaths: true
         )
         let path1 = InterfacePinnedUDPPath(pathId: 1, label: "Interop Path 1", interfaceName: "lo0", isMetered: false, relayHost: "127.0.0.1", relayPort: port)
@@ -94,7 +112,6 @@ final class LinuxRelayInteropTests: XCTestCase {
 
         await client.closeSession()
 
-        // 4. Verify structured JSON telemetry from Rust relay confirms exact byte count, SHA-256 prefix & dual paths
         let closedEvent = try await logCollector.waitForEvent("session_closed", timeoutSeconds: 5.0)
         let closedDetails = try XCTUnwrap(closedEvent["details"] as? [String: Any])
         XCTAssertEqual((closedDetails["reconstructed_bytes"] as? NSNumber)?.intValue, 24_000)
@@ -103,13 +120,33 @@ final class LinuxRelayInteropTests: XCTestCase {
         XCTAssertEqual((closedDetails["replayed_frames"] as? NSNumber)?.intValue, 0)
         XCTAssertEqual((closedDetails["invalid_frames"] as? NSNumber)?.intValue, 0)
 
-        // 5. Verify rogue pinned key fails even against live binary!
+        // 4. Forged PSK must be rejected by live binary
+        let forgedPSKConfig = TransportConfiguration(
+            mode: .remoteRelayUDP,
+            relayIdentityPublicKey: pinnedRelayPub,
+            requireRelayAuthentication: true,
+            preSharedKey: Data(repeating: 0xFF, count: 32),
+            allowMeteredPaths: true
+        )
+        let badPSKPath = InterfacePinnedUDPPath(pathId: 4, label: "Forged PSK Test", interfaceName: "lo0", isMetered: false, relayHost: "127.0.0.1", relayPort: port)
+        try await badPSKPath.connect(timeoutSeconds: 2.0)
+        let forgedPSKClient = TransportClient(configuration: forgedPSKConfig, origin: .remoteRelayInterfacePinned, relay: nil)
+        await forgedPSKClient.registerPath(badPSKPath)
+        do {
+            _ = try await forgedPSKClient.establishSession()
+            XCTFail("Expected forged PSK rejection from live relay")
+        } catch let err as HandshakeAuthenticationError {
+            XCTAssertEqual(err, .rejectedByRelay(HandshakeStatusCode.invalidPSK.rawValue))
+        }
+        await badPSKPath.close()
+
+        // 5. Wrong relay identity pin must be rejected client-side
         let badPin = Data(repeating: 0xAA, count: 32)
         let badConfig = TransportConfiguration(
             mode: .remoteRelayUDP,
             relayIdentityPublicKey: badPin,
             requireRelayAuthentication: true,
-            preSharedKey: pskData,
+            preSharedKey: loadedFromKeychain,
             allowMeteredPaths: true
         )
         let badPath = InterfacePinnedUDPPath(pathId: 3, label: "Rogue Pin Test", interfaceName: "lo0", isMetered: false, relayHost: "127.0.0.1", relayPort: port)
@@ -124,10 +161,14 @@ final class LinuxRelayInteropTests: XCTestCase {
             XCTAssertEqual(err, .relayIdentityMismatch)
         }
         await badPath.close()
+
+        // 6. Verify graceful SIGTERM shutdown logs
+        serverProc.terminate()
+        let shutdownEvent = try await logCollector.waitForEvent("relay_shutting_down", timeoutSeconds: 5.0)
+        XCTAssertNotNil(shutdownEvent["ts_ms"])
     }
 
     private static func locateRelayBinary() -> URL? {
-        // Resolve relative to source tree root: Packages/MultiflowCore/Tests/MultiflowTransportTests/LinuxRelayInteropTests.swift
         var root = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { root.deleteLastPathComponent() }
         let releaseURL = root.appendingPathComponent("Relay/multiflow-relay/target/release/multiflow-relay")

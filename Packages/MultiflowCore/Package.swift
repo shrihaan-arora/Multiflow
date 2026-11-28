@@ -41,7 +41,8 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedFramework("Network"),
-                .linkedFramework("CryptoKit")
+                .linkedFramework("CryptoKit"),
+                .linkedFramework("Security")
             ]
         ),
         .executableTarget(
