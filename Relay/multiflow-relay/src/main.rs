@@ -558,6 +558,45 @@ fn run_keygen(out_dir: Option<PathBuf>) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("check-config") {
+        let cfg_path = args.windows(2).find(|w| w[0] == "--config").map(|w| w[1].as_str());
+        let Some(path) = cfg_path else {
+            eprintln!("Usage: multiflow-relay check-config --config <path>");
+            std::process::exit(2);
+        };
+        let body = fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("failed to read {path}: {e}");
+            std::process::exit(1);
+        });
+        let cfg: RelayConfig = serde_json::from_str(&body).unwrap_or_else(|e| {
+            eprintln!("invalid JSON config {path}: {e}");
+            std::process::exit(1);
+        });
+        if let Some(id_f) = &cfg.identity_key_file {
+            read_protected_hex_file(Path::new(id_f)).unwrap_or_else(|e| {
+                eprintln!("identity_key_file error: {e}");
+                std::process::exit(1);
+            });
+        }
+        if let Some(psk_f) = &cfg.psk_file {
+            read_protected_hex_file(Path::new(psk_f)).unwrap_or_else(|e| {
+                eprintln!("psk_file error: {e}");
+                std::process::exit(1);
+            });
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "ok",
+                "bind_address": cfg.bind_address,
+                "require_psk": cfg.require_psk,
+                "max_active_sessions": cfg.max_active_sessions,
+            }))
+            .unwrap()
+        );
+        return;
+    }
+
     if args.get(1).map(String::as_str) == Some("keygen") {
         let mut out_dir = None;
         let mut idx = 2;

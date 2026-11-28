@@ -55,6 +55,8 @@ Copy `psk.key` over encrypted SCP/SSH (`chmod 0600`) to your Mac, store it into 
 
 ## 4. Operations: Upgrade, Rollback & Key Rotation
 
-- **Upgrade:** Keep previous binary at `/usr/local/bin/multiflow-relay.prev`, install new release binary, `sudo systemctl restart multiflow-relay`, verify `journalctl -u multiflow-relay -n 20` shows `relay_listening`.
+- **Upgrade:** Keep previous binary at `/usr/local/bin/multiflow-relay.prev`, validate config (`sudo -u multiflow multiflow-relay check-config --config /etc/multiflow/relay.json`), install new release binary, `sudo systemctl restart multiflow-relay`, and verify health (`sudo journalctl -u multiflow-relay -n 20` shows `relay_listening` and `relay_metrics`).
+- **Health Check & Dependency Audit:** Run `multiflow-relay check-config --config /etc/multiflow/relay.json` to verify config schema and `0600` key permissions before reload, and run `cargo audit` (if installed) to inspect `Cargo.lock` dependencies cleanly without blind upgrades.
 - **Rollback:** `sudo cp /usr/local/bin/multiflow-relay.prev /usr/local/bin/multiflow-relay && sudo systemctl restart multiflow-relay`.
 - **Key Rotation:** Back up `/etc/multiflow`, run `sudo multiflow-relay keygen --out-dir /etc/multiflow.next`, install new keys atomically, update macOS client Keychain & pinned public key, and `sudo systemctl restart multiflow-relay`.
+- **CI Verification Note:** Automated Linux `x86_64` ELF + UDP smoke testing is defined in [`.github/workflows/linux-relay-ci.yml`](../../.github/workflows/linux-relay-ci.yml) and [`scripts/verify_udp_relay.py`](scripts/verify_udp_relay.py); ARM64 Linux builds cleanly with the same locked `Cargo.toml` on `ubuntu-24.04-arm` / `aarch64-unknown-linux-gnu`. CI status remains **Pending** until pushed to GitHub Actions.

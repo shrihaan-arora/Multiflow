@@ -1,26 +1,55 @@
-name: Linux Relay Build & Verification
+name: Linux Relay CI & Release Verification
 
 on:
   push:
     paths:
       - 'Relay/multiflow-relay/**'
+      - '.github/workflows/linux-relay-ci.yml'
   pull_request:
     paths:
       - 'Relay/multiflow-relay/**'
+      - '.github/workflows/linux-relay-ci.yml'
   workflow_dispatch:
 
 jobs:
-  build-and-test-ubuntu:
+  build-and-verify-ubuntu-x86_64:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Run Rust unit tests & build Linux release binary
+
+      - name: Install Rust stable toolchain (x86_64-unknown-linux-gnu)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust unit tests & build release binary
         working-directory: Relay/multiflow-relay
         run: |
           cargo test --locked
           cargo build --release --locked
-          ./target/release/multiflow-relay keygen --out-dir /tmp/mf-ci-keys
-          test -f /tmp/mf-ci-keys/identity.key
-          test -f /tmp/mf-ci-keys/psk.key
-          stat -c '%a' /tmp/mf-ci-keys/psk.key | grep -q '^600$'
+
+      - name: Verify Linux x86_64 ELF binary format
+        working-directory: Relay/multiflow-relay
+        run: |
+          file ./target/release/multiflow-relay | tee binary-info.txt
+          file ./target/release/multiflow-relay | grep -E "ELF 64-bit LSB.*(pie executable|shared object).*x86-64"
+
+      - name: Verify keygen, 0600 permissions, config check & live UDP relay integration
+        working-directory: Relay/multiflow-relay
+        run: |
+          python3 ./scripts/verify_udp_relay.py ./target/release/multiflow-relay | tee integration-test.log
+
+      - name: Package release archive & upload diagnostics
+        working-directory: Relay/multiflow-relay
+        run: |
+          mkdir -p dist
+          cp ./target/release/multiflow-relay dist/
+          cp -r deploy README.md Dockerfile dist/
+          tar -czf multiflow-relay-linux-x86_64.tar.gz -C dist .
+
+      - name: Upload Linux release bundle & verification logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: multiflow-relay-linux-x86_64
+          path: |
+            Relay/multiflow-relay/multiflow-relay-linux-x86_64.tar.gz
+            Relay/multiflow-relay/binary-info.txt
+            Relay/multiflow-relay/integration-test.log
