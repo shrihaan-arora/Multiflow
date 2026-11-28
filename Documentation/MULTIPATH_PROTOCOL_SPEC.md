@@ -1,51 +1,22 @@
-# Multiflow Multipath Transport Protocol Specification (v1 Draft — Milestone 6)
+# Multiflow Multipath Transport Protocol Specification (v2 Hardened — Milestones 8–9)
 
-## 1. Frame Wire Layout
+## 1. Frame Wire Layout (Fixed 40-Byte Header + AEAD Payload)
 
-Every UDP datagram transmitted across any Multiflow path (`Wi-Fi`, `iPhone USB`, `Simulated`) carries a single encrypted, authenticated binary frame with an unencrypted routing prefix + authenticated header + AEAD ciphertext payload.
+Every UDP datagram transmitted across any Multiflow path (`Wi-Fi`, `iPhone USB`, `Simulated`, `multiflow-relay`) carries a single binary frame capped at `<= 1380` total bytes.
 
-```text
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|   Magic (0x4D46)              |  Ver  | Type  |     Flags     |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                           Session ID                          |
-|                           (64-bit)                            |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|    Path ID    |  Frag Index   |  Frag Count   |   Reserved    |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                        Sequence Number                        |
-|                           (64-bit)                            |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                       Message / Block ID                      |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|        Payload Length         |    Padding / Future Ext       |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-~             AEAD Ciphertext (ChaCha20-Poly1305)               ~
-|                + 16-byte Authentication Tag                   |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-```
-
-### Fixed Header Fields (32 bytes, Big-Endian Network Byte Order)
-1. **Magic (`UInt16`):** `0x4D46` (`"MF"`) — fast rejection of stray UDP datagrams.
-2. **Version (`UInt8`):** Protocol version `0x01`.
-3. **Frame Type (`UInt8`):**
-   - `0x01` `DATA`: Application / payload chunk.
-   - `0x02` `HEARTBEAT`: Lightweight keepalive carrying sender monotonic timestamp (`t_send`) for path RTT measurement.
-   - `0x03` `ACK`: Cumulative + selective acknowledgment (`ackSeq`, `sackBitmask`, echoed heartbeat timestamp, observed receive rate).
-   - `0x04` `CONTROL`: Session teardown, path drain, or key-rotation notice.
-4. **Flags (`UInt8`):**
-   - `0x01` `ENCRYPTED`: Payload sealed with ChaCha20-Poly1305 using 32-byte fixed header (with AEAD tag) as Associated Data (`AAD`).
-   - `0x02` `DUPLICATE`: Frame intentionally mirrored across multiple paths for latency-critical redundancy.
-   - `0x04` `END_OF_MESSAGE`: Marks final fragment of a logical payload block.
-5. **Session ID (`UInt64`):** Cryptographically random identifier established during `SessionInit` / `SessionAck`. Allows relay roaming even if a client path changes NAT IP/port.
-6. **Path ID (`UInt8`):** Identifies which client uplink (`1 = Wi-Fi`, `2 = iPhone USB`, etc.) carried this frame.
-7. **Fragment Index & Count (`UInt8`, `UInt8`):** Enables safe MTU splitting (`<= 1280–1380` bytes per outer datagram) for payloads larger than path MTU without relying on brittle IP fragmentation.
-8. **Sequence Number (`UInt64`):** Globally monotonic per-session stream sequence number used for ordering, replay protection, and duplicate detection.
-9. **Message / Block ID (`UInt32`):** Groups fragments belonging to one logical payload unit for atomic reassembly.
-10. **Payload Length (`UInt16`):** Plaintext payload byte length (`<= maxPayloadBytes`, strictly bounded to prevent oversized buffer allocation).
+### Fixed Header Fields (40 bytes, Big-Endian Network Byte Order — Bound as AEAD AAD)
+1. **Magic (`UInt16`, `[0..1]`):** `0x4D46` (`"MF"`).
+2. **Version (`UInt8`, `[2]`):** Protocol version `0x02`.
+3. **Frame Type (`UInt8`, `[3]`):** `0x01` `DATA`, `0x02` `HEARTBEAT`, `0x03` `ACK`, `0x04` `CONTROL`, `0x05` `HANDSHAKE_INIT` (192B), `0x06` `HANDSHAKE_ACK` (186B).
+4. **Flags (`UInt8`, `[4]`):** `0x01` `ENCRYPTED`, `0x02` `DUPLICATE` (retransmission/redundant copy), `0x04` `END_OF_MESSAGE`.
+5. **Path ID (`UInt8`, `[5]`):** Client path identifier (`1 = Wi-Fi`, `2 = iPhone USB`, etc.).
+6. **Fragment Index & Count (`UInt8`, `[6]`; `UInt8`, `[7]`):** Safe MTU fragmentation (`<= 1324` plaintext payload bytes -> max `40 + 1324 + 16 = 1380` wire bytes).
+7. **Session ID (`UInt64`, `[8..15]`):** CSPRNG session identifier permitting multi-path roaming across NAT endpoints.
+8. **Packet Sequence (`UInt64`, `[16..23]`):** Strictly monotonic per-key wire counter used for `salt(4) || packetSequence(8)` ChaCha20-Poly1305 nonces and 2048-bit sliding `ReplayWindow`. Never reused on retransmissions.
+9. **Stream Sequence (`UInt64`, `[24..31]`):** Logical delivery order preserved across retransmissions on `DATA` frames (and carrying `acknowledgedPacketSequence` on `ACK` headers for pipelined demux).
+10. **Message ID (`UInt32`, `[32..35]`):** Logical block identifier grouping fragments.
+11. **Payload Length (`UInt16`, `[36..37]`):** Strictly validated `<= 1324`.
+12. **Reserved (`UInt16`, `[38..39]`):** Must be `0x0000`.
 
 ---
 

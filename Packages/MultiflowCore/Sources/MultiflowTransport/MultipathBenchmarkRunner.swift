@@ -1,6 +1,6 @@
 import Foundation
 
-/// Single scenario output from the deterministic Milestone 7 simulated benchmark harness.
+/// Single scenario output from the deterministic simulated or physical multipath benchmark harness.
 public struct SimulatedBenchmarkScenarioResult: Identifiable, Codable, Sendable, Equatable {
     public var id: String { scenarioName }
     public let scenarioName: String
@@ -13,6 +13,7 @@ public struct SimulatedBenchmarkScenarioResult: Identifiable, Codable, Sendable,
     public let framesDropped: UInt64
     public let outOfOrderFramesReordered: UInt64
     public let duplicateFramesDropped: UInt64
+    public let replayFramesRejected: UInt64
     public let estimatedReassemblyDelayMilliseconds: Double
     public let recoveryTimeMilliseconds: Double?
     public let isSimulated: Bool
@@ -28,6 +29,7 @@ public struct SimulatedBenchmarkScenarioResult: Identifiable, Codable, Sendable,
         framesDropped: UInt64,
         outOfOrderFramesReordered: UInt64,
         duplicateFramesDropped: UInt64,
+        replayFramesRejected: UInt64 = 0,
         estimatedReassemblyDelayMilliseconds: Double,
         recoveryTimeMilliseconds: Double?,
         isSimulated: Bool = true
@@ -42,6 +44,7 @@ public struct SimulatedBenchmarkScenarioResult: Identifiable, Codable, Sendable,
         self.framesDropped = framesDropped
         self.outOfOrderFramesReordered = outOfOrderFramesReordered
         self.duplicateFramesDropped = duplicateFramesDropped
+        self.replayFramesRejected = replayFramesRejected
         self.estimatedReassemblyDelayMilliseconds = estimatedReassemblyDelayMilliseconds
         self.recoveryTimeMilliseconds = recoveryTimeMilliseconds
         self.isSimulated = isSimulated
@@ -107,6 +110,7 @@ public enum MultipathBenchmarkRunner {
         delayScale: Double = 0.25,
         failPathIdMidTransfer: UInt8?
     ) async throws -> SimulatedBenchmarkScenarioResult {
+        let relay = TransportRelay(configuration: .simulatedLabDefault)
         let config = TransportConfiguration(
             mode: .simulatedMultipathLab,
             schedulingMode: .latencyWeightedAggregate,
@@ -114,11 +118,12 @@ public enum MultipathBenchmarkRunner {
             reorderTimeoutMilliseconds: 120,
             maxReorderWindowFrames: 512,
             maxInflightFramesPerPath: 32,
+            relayIdentityPublicKey: relay.identityPublicKeyRaw,
+            requireRelayAuthentication: true,
             allowMeteredPaths: true,
             maxMeteredTrafficShare: 0.50
         )
 
-        let relay = TransportRelay(configuration: config)
         let client = TransportClient(configuration: config, origin: .simulated, relay: relay)
 
         var simLinks: [UInt8: SimulatedTransportPath] = [:]
@@ -161,9 +166,10 @@ public enum MultipathBenchmarkRunner {
             perPathRates[p.pathId] = Double(p.bytesDelivered) / (durationMs / 1000.0)
         }
 
+        let measuredDelay = metrics.reassemblyDelayMilliseconds
         let minRTT = metrics.paths.map(\.ewmaRTTMilliseconds).min() ?? 0
         let maxRTT = metrics.paths.map(\.ewmaRTTMilliseconds).max() ?? 0
-        let reassemblyDelayEstimate = max(0, maxRTT - minRTT)
+        let reassemblyDelayEstimate = measuredDelay > 0 ? measuredDelay : max(0, maxRTT - minRTT)
 
         await client.closeSession()
 
@@ -178,6 +184,7 @@ public enum MultipathBenchmarkRunner {
             framesDropped: totalDrops,
             outOfOrderFramesReordered: metrics.outOfOrderFramesReordered,
             duplicateFramesDropped: metrics.duplicateFramesDropped,
+            replayFramesRejected: metrics.replayFramesRejected,
             estimatedReassemblyDelayMilliseconds: reassemblyDelayEstimate,
             recoveryTimeMilliseconds: recoveryElapsed
         )

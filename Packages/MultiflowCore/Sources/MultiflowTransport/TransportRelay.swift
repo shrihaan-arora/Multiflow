@@ -2,82 +2,274 @@ import Foundation
 import Network
 import CryptoKit
 
-/// Local & future-Linux-compatible multipath relay component.
-/// Authenticates client sessions, accepts encrypted frames across multiple independent paths,
-/// runs `ReassemblyBuffer` to reconstruct original payloads byte-for-byte, and cleans up expired sessions.
+/// Hardened in-process & local-loopback UDP multipath relay.
+/// Authenticates every session with its persistent Ed25519 identity key (plus optional PSK / client Ed25519),
+/// enforces timestamp skew & handshake nonce anti-replay, protects all incoming encrypted frames
+/// via sliding-bitmap `ReplayWindow`, enforces bounded `ReassemblyBuffer`, and respects session limits.
 public actor TransportRelay {
     private struct RelaySessionRecord: Sendable {
         let session: TransportSession
         var reassembly: ReassemblyBuffer
+        var incomingReplayWindow: ReplayWindow = ReplayWindow()
         var observedPaths: Set<UInt8> = []
         var receivedFrames: UInt64 = 0
         var invalidFramesRejected: UInt64 = 0
+        var replayFramesRejected: UInt64 = 0
         var lastSeenAt: Date
-        var outgoingAckSeq: UInt64 = 0
+        var outgoingPacketSeq: UInt64 = 0
         var reconstructedPayloads: [Data] = []
+        var totalRetainedBytes: Int = 0
     }
 
     private let configuration: TransportConfiguration
+    public nonisolated let identityPrivateKey: Curve25519.Signing.PrivateKey
+    public nonisolated let identityPublicKeyRaw: Data
+    public nonisolated let identityFingerprintHex: String
+    private let maxRetainedBytesPerSession: Int
+
     private var sessions: [UInt64: RelaySessionRecord] = [:]
+    private var seenHandshakeNonces: [Data: Date] = [:]
     private var udpListener: NWListener?
     private let listenerQueue = DispatchQueue(label: "com.multiflow.transport.relay", qos: .userInitiated)
 
     public private(set) var listeningPort: UInt16?
+    public private(set) var totalRejectedHandshakes: UInt64 = 0
 
-    public init(configuration: TransportConfiguration = .simulatedLabDefault) {
+    public init(
+        configuration: TransportConfiguration = .simulatedLabDefault,
+        identityPrivateKey: Curve25519.Signing.PrivateKey = Curve25519.Signing.PrivateKey(),
+        maxRetainedBytesPerSession: Int = 8 * 1024 * 1024
+    ) {
         self.configuration = configuration
+        self.identityPrivateKey = identityPrivateKey
+        self.identityPublicKeyRaw = identityPrivateKey.publicKey.rawRepresentation
+        self.identityFingerprintHex = TransportSession.fingerprintHex(for: identityPrivateKey.publicKey.rawRepresentation)
+        self.maxRetainedBytesPerSession = max(256 * 1024, maxRetainedBytesPerSession)
     }
 
-    // MARK: - Handshake & Session Lifecycle
+    // MARK: - Authenticated Handshake
 
-    /// Completes X25519 ephemeral key agreement for a new multipath session and returns relay handshake ack + keys.
+    /// Processes a wire `FrameType.handshakeInit` datagram and returns an encoded `FrameType.handshakeAck` wire datagram.
+    public func handleHandshakeWire(_ handshakeFrameWire: Data, now: Date = Date()) -> Data? {
+        guard let decoded = try? FrameDecoder.decode(wireData: handshakeFrameWire, cipher: nil, requireEncryption: false),
+              decoded.header.frameType == .handshakeInit,
+              let initPayload = try? TransportHandshakeInit.decodeBinary(from: decoded.payload) else {
+            totalRejectedHandshakes += 1
+            return nil
+        }
+
+        let ackPayload: TransportHandshakeAck
+        do {
+            let result = try acceptHandshake(initPayload, now: now)
+            ackPayload = result.ack
+        } catch let authErr as HandshakeAuthenticationError {
+            totalRejectedHandshakes += 1
+            let code: HandshakeStatusCode = switch authErr {
+            case .expiredTimestamp: .expiredTimestamp
+            case .replayedNonce: .replayedNonce
+            case .invalidClientSignature: .unauthorizedClient
+            case .invalidPreSharedKey: .invalidPSK
+            case .sessionCapacityExceeded: .capacityExceeded
+            default: .invalidKey
+            }
+            ackPayload = buildSignedRejectionAck(handshakeInit: initPayload, statusCode: code)
+        } catch {
+            totalRejectedHandshakes += 1
+            ackPayload = buildSignedRejectionAck(handshakeInit: initPayload, statusCode: .invalidKey)
+        }
+
+        return try? FrameEncoder.encode(
+            frameType: .handshakeAck,
+            flags: [],
+            sessionId: initPayload.sessionId,
+            pathId: decoded.header.pathId,
+            packetSequence: 1,
+            streamSequence: 0,
+            messageId: 0,
+            payload: ackPayload.encodeBinary(),
+            cipher: nil
+        )
+    }
+
     public func acceptHandshake(
-        _ handshakeInit: TransportHandshakeInit
+        _ handshakeInit: TransportHandshakeInit,
+        now: Date = Date()
     ) throws -> (ack: TransportHandshakeAck, clientC2RCipher: FrameCipherContext, clientR2CCipher: FrameCipherContext) {
+        // 1. Validate timestamp skew window against replay/stale captures
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let toleranceMs = Int64(configuration.handshakeTimestampToleranceSeconds * 1000)
+        if abs(nowMs - handshakeInit.timestampMilliseconds) > toleranceMs {
+            throw HandshakeAuthenticationError.expiredTimestamp
+        }
+
+        // 2. Enforce anti-replay nonce uniqueness across active window
+        pruneExpiredHandshakeNonces(now: now)
+        if seenHandshakeNonces[handshakeInit.clientNonce] != nil {
+            throw HandshakeAuthenticationError.replayedNonce
+        }
+        seenHandshakeNonces[handshakeInit.clientNonce] = now
+
+        // 3. Enforce PSK HMAC verification if relay is configured with a Pre-Shared Key
+        if let psk = configuration.preSharedKey, !psk.isEmpty {
+            let macKey = SymmetricKey(data: SHA256.hash(data: psk))
+            var macMsg = Data("Multiflow-PSK-v2".utf8)
+            macMsg.append(handshakeInit.transcriptPrefix())
+            let expectedMac = Data(HMAC<SHA256>.authenticationCode(for: macMsg, using: macKey))
+            guard TransportSession.constantTimeEqual(expectedMac, handshakeInit.pskMacTag) else {
+                throw HandshakeAuthenticationError.invalidPreSharedKey
+            }
+        }
+
+        // 4. Verify optional client Ed25519 signature when client identity key is non-zero
+        let allZeroPub = Data(repeating: 0, count: 32)
+        if handshakeInit.clientIdentityPublicKeyRaw != allZeroPub {
+            let clientSignPub = try Curve25519.Signing.PublicKey(rawRepresentation: handshakeInit.clientIdentityPublicKeyRaw)
+            var clientAuthMsg = Data("Multiflow-Client-Auth-v2".utf8)
+            clientAuthMsg.append(handshakeInit.transcriptPrefix())
+            guard clientSignPub.isValidSignature(handshakeInit.clientSignature, for: clientAuthMsg) else {
+                throw HandshakeAuthenticationError.invalidClientSignature
+            }
+        }
+
+        // 5. Enforce session table capacity limits (cleanup expired first)
+        _ = cleanupExpiredSessions(now: now)
+        if sessions[handshakeInit.sessionId] == nil && sessions.count >= configuration.maxActiveRelaySessions {
+            throw HandshakeAuthenticationError.sessionCapacityExceeded
+        }
+
+        // 6. X25519 key agreement & transcript-bound HKDF-SHA256 derivation
         let clientPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: handshakeInit.clientEphemeralPublicKeyRaw)
         let relayPriv = Curve25519.KeyAgreement.PrivateKey()
         let shared = try relayPriv.sharedSecretFromKeyAgreement(with: clientPub)
-        let ciphers = TransportSession.deriveSessionCiphers(sharedSecret: shared, sessionId: handshakeInit.sessionId)
+        let relayNonce = TransportSession.randomBytes(count: 16)
+
+        let derived = TransportSession.deriveSessionKeys(
+            sharedSecret: shared,
+            handshakeInit: handshakeInit,
+            relayNonce: relayNonce,
+            relayEphemeralPublicKeyRaw: relayPriv.publicKey.rawRepresentation,
+            relayIdentityPublicKeyRaw: identityPublicKeyRaw,
+            preSharedKey: configuration.preSharedKey
+        )
+
+        let unsignedDraft = TransportHandshakeAck(
+            sessionId: handshakeInit.sessionId,
+            accepted: true,
+            statusCode: .ok,
+            relayNonce: relayNonce,
+            relayEphemeralPublicKeyRaw: relayPriv.publicKey.rawRepresentation,
+            relayIdentityPublicKeyRaw: identityPublicKeyRaw
+        )
+        let confirmTag = TransportSession.computeKeyConfirmationTag(
+            confirmationKey: derived.confirmationKey,
+            handshakeInit: handshakeInit,
+            ackUnsignedPrefix: unsignedDraft.unsignedPrefix()
+        )
+        let signedDraft = TransportHandshakeAck(
+            sessionId: handshakeInit.sessionId,
+            accepted: true,
+            statusCode: .ok,
+            relayNonce: relayNonce,
+            relayEphemeralPublicKeyRaw: relayPriv.publicKey.rawRepresentation,
+            relayIdentityPublicKeyRaw: identityPublicKeyRaw,
+            keyConfirmationTag: confirmTag
+        )
+        let signature = try TransportSession.signRelayTranscript(
+            signingKey: identityPrivateKey,
+            handshakeInit: handshakeInit,
+            ackSignedPrefix: signedDraft.signedPrefix()
+        )
+        let finalAck = TransportHandshakeAck(
+            sessionId: handshakeInit.sessionId,
+            accepted: true,
+            statusCode: .ok,
+            relayNonce: relayNonce,
+            relayEphemeralPublicKeyRaw: relayPriv.publicKey.rawRepresentation,
+            relayIdentityPublicKeyRaw: identityPublicKeyRaw,
+            keyConfirmationTag: confirmTag,
+            relaySignature: signature
+        )
 
         let session = TransportSession(
             sessionId: handshakeInit.sessionId,
-            clientToRelayCipher: ciphers.clientToRelay,
-            relayToClientCipher: ciphers.relayToClient
+            clientToRelayCipher: derived.clientToRelay,
+            relayToClientCipher: derived.relayToClient,
+            relayIdentityPublicKeyRaw: identityPublicKeyRaw,
+            isAuthenticated: true
         )
         let reassembly = ReassemblyBuffer(
             maxWindowFrames: configuration.maxReorderWindowFrames,
+            maxBufferedBytes: configuration.maxBufferedBytes,
             reorderTimeoutMilliseconds: configuration.reorderTimeoutMilliseconds
         )
         sessions[handshakeInit.sessionId] = RelaySessionRecord(
             session: session,
             reassembly: reassembly,
-            lastSeenAt: Date()
+            lastSeenAt: now
         )
 
-        let ack = TransportHandshakeAck(
-            sessionId: handshakeInit.sessionId,
-            relayEphemeralPublicKeyRaw: relayPriv.publicKey.rawRepresentation,
-            accepted: true
-        )
-        return (ack, ciphers.clientToRelay, ciphers.relayToClient)
+        return (finalAck, derived.clientToRelay, derived.relayToClient)
     }
 
-    // MARK: - Frame Ingestion, Verification & Reassembly
+    private func buildSignedRejectionAck(
+        handshakeInit: TransportHandshakeInit,
+        statusCode: HandshakeStatusCode
+    ) -> TransportHandshakeAck {
+        let draft = TransportHandshakeAck(
+            sessionId: handshakeInit.sessionId,
+            accepted: false,
+            statusCode: statusCode,
+            relayNonce: TransportSession.randomBytes(count: 16),
+            relayEphemeralPublicKeyRaw: Data(repeating: 0, count: 32),
+            relayIdentityPublicKeyRaw: identityPublicKeyRaw
+        )
+        let sig = (try? TransportSession.signRelayTranscript(
+            signingKey: identityPrivateKey,
+            handshakeInit: handshakeInit,
+            ackSignedPrefix: draft.signedPrefix()
+        )) ?? Data(repeating: 0, count: 64)
+        return TransportHandshakeAck(
+            sessionId: handshakeInit.sessionId,
+            accepted: false,
+            statusCode: statusCode,
+            relayNonce: draft.relayNonce,
+            relayEphemeralPublicKeyRaw: draft.relayEphemeralPublicKeyRaw,
+            relayIdentityPublicKeyRaw: identityPublicKeyRaw,
+            keyConfirmationTag: Data(repeating: 0, count: 32),
+            relaySignature: sig
+        )
+    }
 
-    /// Validates, decrypts, orders, and reassembles an incoming wire frame from any client path,
-    /// returning an authenticated `ACK` frame when valid (or `nil` on corrupted/unauthenticated input).
+    private func pruneExpiredHandshakeNonces(now: Date) {
+        let cutoff = configuration.handshakeTimestampToleranceSeconds * 2.0
+        seenHandshakeNonces = seenHandshakeNonces.filter { now.timeIntervalSince($0.value) <= cutoff }
+        if seenHandshakeNonces.count > 4096 {
+            let sorted = seenHandshakeNonces.sorted { $0.value < $1.value }.prefix(2048)
+            for (nonce, _) in sorted {
+                seenHandshakeNonces.removeValue(forKey: nonce)
+            }
+        }
+    }
+
+    // MARK: - Authenticated Frame Ingestion, Replay Protection & Reassembly
+
     public func ingestWireFrame(_ wireData: Data, fromPathId pathId: UInt8) -> Data? {
-        guard wireData.count >= FrameEncoder.headerWireSize else { return nil }
-        let magic = UInt16(wireData[0]) << 8 | UInt16(wireData[1])
+        guard wireData.count >= FrameEncoder.headerWireSize,
+              wireData.count <= FrameEncoder.maxTargetDatagramBytes else {
+            return nil
+        }
+        let magic = wireData.readBigEndianUInt16(at: 0)
         guard magic == FrameHeader.magic else { return nil }
 
-        var sessionId: UInt64 = 0
-        for i in 0..<8 {
-            sessionId = (sessionId << 8) | UInt64(wireData[6 + i])
+        // Handle UDP wire handshake datagrams cleanly
+        if wireData[3] == FrameType.handshakeInit.rawValue {
+            return handleHandshakeWire(wireData)
         }
 
+        let sessionId = wireData.readBigEndianUInt64(at: 8)
         guard var record = sessions[sessionId] else { return nil }
 
+        // Verify ChaCha20-Poly1305 AEAD tag + AAD before mutating session or reassembly state
         let decoded: DecodedTransportFrame
         do {
             decoded = try FrameDecoder.decode(
@@ -91,54 +283,88 @@ public actor TransportRelay {
             return nil
         }
 
+        // Enforce sliding-bitmap replay protection synchronously inside actor turn (zero reentrancy!)
+        guard record.incomingReplayWindow.checkAndMark(decoded.header.packetSequence) else {
+            record.replayFramesRejected += 1
+            sessions[sessionId] = record
+            return nil
+        }
+
         let now = Date()
         record.lastSeenAt = now
         record.observedPaths.insert(pathId)
         record.receivedFrames += 1
 
+        var echoedTimestampNanos: UInt64 = 0
+        var shouldCloseSession = false
+
         switch decoded.header.frameType {
         case .data:
             let outcome = record.reassembly.insert(decoded, now: now)
-            if !outcome.emittedMessages.isEmpty {
-                record.reconstructedPayloads.append(contentsOf: outcome.emittedMessages)
+            for msg in outcome.emittedMessages {
+                appendRetainedPayload(msg, to: &record)
             }
         case .heartbeat:
-            // Advance sequence cleanly so heartbeats do not block data sequence expectations if sequenced,
-            // or handle control/heartbeat out-of-band without stalling data.
-            _ = record.reassembly.insert(decoded, now: now)
-        case .control, .ack:
+            if let hb = try? TransportHeartbeatPayload.decodeBinary(from: decoded.payload) {
+                echoedTimestampNanos = hb.clientTimestampNanos
+            }
+        case .control:
+            if let ctrl = try? TransportControlPayload.decodeBinary(from: decoded.payload),
+               ctrl.command == .closeSession {
+                shouldCloseSession = true
+            }
+        case .ack, .handshakeInit, .handshakeAck:
             break
         }
 
-        record.outgoingAckSeq += 1
-        let ackSeq = record.outgoingAckSeq
-        let expected = record.reassembly.currentExpectedSequence
-        sessions[sessionId] = record
+        record.outgoingPacketSeq += 1
+        let ackPacketSeq = record.outgoingPacketSeq
+        let expectedStreamSeq = record.reassembly.currentExpectedSequence
+        let highestContiguous = expectedStreamSeq > 1 ? (expectedStreamSeq - 1) : 0
+        let r2cCipher = record.session.relayToClientCipher
+
+        if shouldCloseSession {
+            sessions.removeValue(forKey: sessionId)
+        } else {
+            sessions[sessionId] = record
+        }
 
         let ackPayload = TransportAckPayload(
-            acknowledgedSequence: decoded.header.sequenceNumber,
-            highestContiguousSequence: expected > 1 ? (expected - 1) : 0
+            acknowledgedPacketSequence: decoded.header.packetSequence,
+            acknowledgedStreamSequence: decoded.header.streamSequence,
+            highestContiguousStreamSequence: highestContiguous,
+            receivedPathId: pathId,
+            echoedTimestampNanos: echoedTimestampNanos
         )
-        guard let ackBytes = try? JSONEncoder().encode(ackPayload) else { return nil }
 
+        // Note: `streamSequence` in ACK header carries `acknowledgedPacketSequence` for pipelined demux!
         return try? FrameEncoder.encode(
             frameType: .ack,
             flags: [.encrypted],
             sessionId: sessionId,
             pathId: pathId,
-            sequenceNumber: ackSeq,
+            packetSequence: ackPacketSeq,
+            streamSequence: decoded.header.packetSequence,
             messageId: 0,
-            payload: ackBytes,
-            cipher: record.session.relayToClientCipher
+            payload: ackPayload.encodeBinary(),
+            cipher: r2cCipher
         )
     }
 
-    /// Flushes expired reorder gaps for a session so partial loss cannot stall remaining frames.
+    private func appendRetainedPayload(_ msg: Data, to record: inout RelaySessionRecord) {
+        record.reconstructedPayloads.append(msg)
+        record.totalRetainedBytes += msg.count
+        while record.totalRetainedBytes > maxRetainedBytesPerSession, !record.reconstructedPayloads.isEmpty {
+            let removed = record.reconstructedPayloads.removeFirst()
+            record.totalRetainedBytes = max(0, record.totalRetainedBytes - removed.count)
+        }
+    }
+
     public func flushExpiredGaps(for sessionId: UInt64, now: Date = Date()) {
         guard var record = sessions[sessionId] else { return }
         let outcome = record.reassembly.flushExpiredGaps(now: now)
-        if !outcome.emittedMessages.isEmpty {
-            record.reconstructedPayloads.append(contentsOf: outcome.emittedMessages)
+        for msg in outcome.emittedMessages {
+            appendRetainedPayload(msg, to: &record)
         }
         sessions[sessionId] = record
     }
@@ -146,6 +372,7 @@ public actor TransportRelay {
     public func reconstructedData(for sessionId: UInt64) -> Data {
         guard let record = sessions[sessionId] else { return Data() }
         var combined = Data()
+        combined.reserveCapacity(record.totalRetainedBytes)
         for chunk in record.reconstructedPayloads {
             combined.append(chunk)
         }
@@ -155,20 +382,24 @@ public actor TransportRelay {
     public func sessionStats(for sessionId: UInt64) -> (
         receivedFrames: UInt64,
         invalidFramesRejected: UInt64,
+        replayFramesRejected: UInt64,
         duplicatesDropped: UInt64,
         missingSkipped: UInt64,
         outOfOrderFrames: UInt64,
         bufferedCount: Int,
+        reassemblyDelayMs: Double,
         observedPaths: Set<UInt8>
     )? {
         guard let record = sessions[sessionId] else { return nil }
         return (
             record.receivedFrames,
             record.invalidFramesRejected,
+            record.replayFramesRejected,
             record.reassembly.totalDuplicateFramesDropped,
             record.reassembly.totalMissingFramesSkipped,
             record.reassembly.totalOutOfOrderFrames,
             record.reassembly.bufferedFrameCount,
+            record.reassembly.averageReassemblyDelayMilliseconds,
             record.observedPaths
         )
     }
@@ -177,7 +408,6 @@ public actor TransportRelay {
         sessions.count
     }
 
-    /// Removes expired sessions to ensure bounded relay resource usage.
     @discardableResult
     public func cleanupExpiredSessions(now: Date = Date()) -> Int {
         let before = sessions.count
@@ -193,7 +423,6 @@ public actor TransportRelay {
 
     // MARK: - Local Loopback UDP Relay Test Harness (127.0.0.1)
 
-    /// Starts a real `NWListener` UDP socket bound to `127.0.0.1` for local multi-path loopback validation.
     public func startLocalLoopbackUDPRelay(port: UInt16 = 0) async throws -> UInt16 {
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
@@ -252,7 +481,7 @@ public actor TransportRelay {
         connection.receiveMessage { [weak self] content, _, _, error in
             guard let self else { return }
             if let data = content, !data.isEmpty {
-                let pathId = data.count > 14 ? data[14] : 0
+                let pathId = data.count > 5 ? data[5] : 0
                 Task {
                     if let ack = await self.ingestWireFrame(data, fromPathId: pathId) {
                         connection.send(content: ack, completion: .contentProcessed { _ in })

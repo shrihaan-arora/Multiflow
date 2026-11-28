@@ -14,3 +14,6 @@ build/
 *.log
 .env
 .env.*
+
+# Rust relay build artifacts
+Relay/multiflow-relay/target/

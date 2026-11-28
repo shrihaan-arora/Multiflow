@@ -14,7 +14,7 @@ final class MultipathTransportE2ETests: XCTestCase {
         }
 
         // Backpressure saturated on Wi-Fi -> skips path 1 cleanly
-        let saturatedWiFi = TransportPathMetrics(pathId: 1, label: "Wi-Fi", interfaceName: "sim-wifi", isMetered: false, health: .active, ewmaRTTMilliseconds: 25, inflightCount: 4)
+        let saturatedWiFi = TransportPathMetrics(pathId: 1, label: "Wi-Fi", interfaceName: "sim-wifi", isMetered: false, health: .active, ewmaRTTMilliseconds: 25, congestionWindow: 4, inflightCount: 4)
         XCTAssertTrue(scheduler.selectPaths(from: [saturatedWiFi, usb], configuration: strictConfig).isEmpty)
 
         // Redundant critical control mode -> uses both when metered allowed
@@ -69,7 +69,7 @@ final class MultipathTransportE2ETests: XCTestCase {
         XCTAssertNotNil(stats)
         XCTAssertEqual(stats?.observedPaths, Set([1, 2]))
         XCTAssertGreaterThan(stats?.invalidFramesRejected ?? 0, 0)
-        XCTAssertGreaterThan(stats?.duplicatesDropped ?? 0, 0)
+        XCTAssertGreaterThan((stats?.duplicatesDropped ?? 0) + (stats?.replayFramesRejected ?? 0), 0)
         XCTAssertGreaterThan(metrics.outOfOrderFramesReordered, 0)
 
         await client.closeSession()
@@ -110,13 +110,15 @@ final class MultipathTransportE2ETests: XCTestCase {
     }
 
     func testLocalLoopbackUDPRelayEndToEnd() async throws {
+        let relay = TransportRelay(configuration: .simulatedLabDefault)
         let config = TransportConfiguration(
             mode: .localLoopbackRelay,
             schedulingMode: .latencyWeightedAggregate,
             maxPayloadPerFrame: 900,
+            relayIdentityPublicKey: relay.identityPublicKeyRaw,
+            requireRelayAuthentication: true,
             allowMeteredPaths: true
         )
-        let relay = TransportRelay(configuration: config)
         let port = try await relay.startLocalLoopbackUDPRelay(port: 0)
 
         let udpPath1 = InterfacePinnedUDPPath(pathId: 1, label: "Loopback A", interfaceName: "lo0", isMetered: false, relayHost: "127.0.0.1", relayPort: port)
@@ -124,17 +126,22 @@ final class MultipathTransportE2ETests: XCTestCase {
         try await udpPath1.connect()
         try await udpPath2.connect()
 
-        let client = TransportClient(configuration: config, origin: .localLoopbackRelay, relay: relay)
+        // Pass `relay: nil` to prove client communicates purely over real UDP datagrams (handshake + data + ACKs)!
+        let client = TransportClient(configuration: config, origin: .localLoopbackRelay, relay: nil)
         await client.registerPath(udpPath1)
         await client.registerPath(udpPath2)
 
-        let payload = MultipathBenchmarkRunner.deterministicPayload(byteCount: 9_000)
+        let payload = MultipathBenchmarkRunner.deterministicPayload(byteCount: 18_000)
         let sid = try await client.establishSession()
+        let hbRTTs = await client.sendHeartbeats()
+        XCTAssertFalse(hbRTTs.isEmpty)
+
         let snap = try await client.sendPayload(payload, maxRetriesPerFrame: 3)
 
         let reconstructed = await relay.reconstructedData(for: sid)
         XCTAssertEqual(reconstructed, payload)
         XCTAssertEqual(snap.origin, .localLoopbackRelay)
+        XCTAssertEqual(snap.authenticationStatus, .authenticatedPinnedRelay)
 
         await client.closeSession()
         await relay.stopLocalLoopbackUDPRelay()
