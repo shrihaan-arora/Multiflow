@@ -9,12 +9,40 @@
 /* Begin PBXBuildFile section */
 		A10000010000000000000001 /* MultiflowApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000001 /* MultiflowApp.swift */; };
 		A10000010000000000000002 /* MultiflowCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000080000000000000001 /* MultiflowCore */; };
+		A10000010000000000000003 /* MultiflowTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000004 /* MultiflowTheme.swift */; };
+		A10000010000000000000004 /* MultiflowAppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000005 /* MultiflowAppState.swift */; };
+		A10000010000000000000005 /* SummaryMetricCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000006 /* SummaryMetricCard.swift */; };
+		A10000010000000000000006 /* ThroughputChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000007 /* ThroughputChart.swift */; };
+		A10000010000000000000007 /* ConnectionHealthPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000008 /* ConnectionHealthPanel.swift */; };
+		A10000010000000000000008 /* NetworkInterfaceCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000009 /* NetworkInterfaceCard.swift */; };
+		A10000010000000000000009 /* SchedulerRecommendationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000000A /* SchedulerRecommendationView.swift */; };
+		A1000001000000000000000A /* NetworkTopologyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000000B /* NetworkTopologyView.swift */; };
+		A1000001000000000000000B /* TrafficHistoryTimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000000C /* TrafficHistoryTimelineView.swift */; };
+		A1000001000000000000000C /* OverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000000D /* OverviewView.swift */; };
+		A1000001000000000000000D /* ConnectionsAndTrafficViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000000E /* ConnectionsAndTrafficViews.swift */; };
+		A1000001000000000000000E /* TopologySchedulingLogsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000000F /* TopologySchedulingLogsViews.swift */; };
+		A1000001000000000000000F /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000010 /* SettingsView.swift */; };
+		A10000010000000000000010 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000011 /* DashboardView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		A10000020000000000000001 /* MultiflowApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiflowApp.swift; sourceTree = "<group>"; };
 		A10000020000000000000002 /* Multiflow.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Multiflow.entitlements; sourceTree = "<group>"; };
 		A10000020000000000000003 /* Multiflow.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Multiflow.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000020000000000000004 /* MultiflowTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiflowTheme.swift; sourceTree = "<group>"; };
+		A10000020000000000000005 /* MultiflowAppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiflowAppState.swift; sourceTree = "<group>"; };
+		A10000020000000000000006 /* SummaryMetricCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SummaryMetricCard.swift; sourceTree = "<group>"; };
+		A10000020000000000000007 /* ThroughputChart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThroughputChart.swift; sourceTree = "<group>"; };
+		A10000020000000000000008 /* ConnectionHealthPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionHealthPanel.swift; sourceTree = "<group>"; };
+		A10000020000000000000009 /* NetworkInterfaceCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkInterfaceCard.swift; sourceTree = "<group>"; };
+		A1000002000000000000000A /* SchedulerRecommendationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SchedulerRecommendationView.swift; sourceTree = "<group>"; };
+		A1000002000000000000000B /* NetworkTopologyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkTopologyView.swift; sourceTree = "<group>"; };
+		A1000002000000000000000C /* TrafficHistoryTimelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrafficHistoryTimelineView.swift; sourceTree = "<group>"; };
+		A1000002000000000000000D /* OverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverviewView.swift; sourceTree = "<group>"; };
+		A1000002000000000000000E /* ConnectionsAndTrafficViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionsAndTrafficViews.swift; sourceTree = "<group>"; };
+		A1000002000000000000000F /* TopologySchedulingLogsViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TopologySchedulingLogsViews.swift; sourceTree = "<group>"; };
+		A10000020000000000000010 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		A10000020000000000000011 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -41,6 +69,9 @@
 			isa = PBXGroup;
 			children = (
 				A10000020000000000000001 /* MultiflowApp.swift */,
+				A10000040000000000000005 /* Theme */,
+				A10000040000000000000006 /* State */,
+				A10000040000000000000007 /* UI */,
 				A10000040000000000000003 /* Resources */,
 			);
 			path = App;
@@ -60,6 +91,65 @@
 				A10000020000000000000003 /* Multiflow.app */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		A10000040000000000000005 /* Theme */ = {
+			isa = PBXGroup;
+			children = (
+				A10000020000000000000004 /* MultiflowTheme.swift */,
+			);
+			path = Theme;
+			sourceTree = "<group>";
+		};
+		A10000040000000000000006 /* State */ = {
+			isa = PBXGroup;
+			children = (
+				A10000020000000000000005 /* MultiflowAppState.swift */,
+			);
+			path = State;
+			sourceTree = "<group>";
+		};
+		A10000040000000000000007 /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				A10000040000000000000008 /* Components */,
+				A10000040000000000000009 /* Sections */,
+				A1000004000000000000000A /* Dashboard */,
+			);
+			path = UI;
+			sourceTree = "<group>";
+		};
+		A10000040000000000000008 /* Components */ = {
+			isa = PBXGroup;
+			children = (
+				A10000020000000000000006 /* SummaryMetricCard.swift */,
+				A10000020000000000000007 /* ThroughputChart.swift */,
+				A10000020000000000000008 /* ConnectionHealthPanel.swift */,
+				A10000020000000000000009 /* NetworkInterfaceCard.swift */,
+				A1000002000000000000000A /* SchedulerRecommendationView.swift */,
+				A1000002000000000000000B /* NetworkTopologyView.swift */,
+				A1000002000000000000000C /* TrafficHistoryTimelineView.swift */,
+			);
+			path = Components;
+			sourceTree = "<group>";
+		};
+		A10000040000000000000009 /* Sections */ = {
+			isa = PBXGroup;
+			children = (
+				A1000002000000000000000D /* OverviewView.swift */,
+				A1000002000000000000000E /* ConnectionsAndTrafficViews.swift */,
+				A1000002000000000000000F /* TopologySchedulingLogsViews.swift */,
+				A10000020000000000000010 /* SettingsView.swift */,
+			);
+			path = Sections;
+			sourceTree = "<group>";
+		};
+		A1000004000000000000000A /* Dashboard */ = {
+			isa = PBXGroup;
+			children = (
+				A10000020000000000000011 /* DashboardView.swift */,
+			);
+			path = Dashboard;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -121,6 +211,20 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000010000000000000001 /* MultiflowApp.swift in Sources */,
+				A10000010000000000000003 /* MultiflowTheme.swift in Sources */,
+				A10000010000000000000004 /* MultiflowAppState.swift in Sources */,
+				A10000010000000000000005 /* SummaryMetricCard.swift in Sources */,
+				A10000010000000000000006 /* ThroughputChart.swift in Sources */,
+				A10000010000000000000007 /* ConnectionHealthPanel.swift in Sources */,
+				A10000010000000000000008 /* NetworkInterfaceCard.swift in Sources */,
+				A10000010000000000000009 /* SchedulerRecommendationView.swift in Sources */,
+				A1000001000000000000000A /* NetworkTopologyView.swift in Sources */,
+				A1000001000000000000000B /* TrafficHistoryTimelineView.swift in Sources */,
+				A1000001000000000000000C /* OverviewView.swift in Sources */,
+				A1000001000000000000000D /* ConnectionsAndTrafficViews.swift in Sources */,
+				A1000001000000000000000E /* TopologySchedulingLogsViews.swift in Sources */,
+				A1000001000000000000000F /* SettingsView.swift in Sources */,
+				A10000010000000000000010 /* DashboardView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

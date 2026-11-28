@@ -10,6 +10,10 @@ let package = Package(
         .library(
             name: "MultiflowCore",
             targets: ["MultiflowCore"]
+        ),
+        .executable(
+            name: "multiflow-validate",
+            targets: ["MultiflowValidate"]
         )
     ],
     targets: [
@@ -23,6 +27,13 @@ let package = Package(
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("CoreWLAN"),
                 .linkedFramework("IOKit")
+            ]
+        ),
+        .executableTarget(
+            name: "MultiflowValidate",
+            dependencies: ["MultiflowCore"],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
             ]
         ),
         .testTarget(

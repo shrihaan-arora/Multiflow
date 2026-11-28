@@ -56,6 +56,31 @@ final class TrafficSchedulerTests: XCTestCase {
         XCTAssertEqual(tieReport.preferredInterfaceBSD, "en3")
     }
 
+    func testUnconfiguredThunderboltOrEthernetNeverBeatsConnectedWiFi() {
+        // Reproduces real Apple Silicon host topology where en1/en2 Thunderbolt interfaces have no IP.
+        let unconfiguredThunderbolt = ManagedInterfaceState(
+            info: NetworkInterfaceInfo(
+                bsdName: "en1",
+                displayName: "Thunderbolt 1",
+                index: 5,
+                kind: .wiredEthernet,
+                status: .up,
+                isUp: true,
+                isRunning: true,
+                addresses: []
+            ),
+            metrics: nil,
+            health: ConnectionHealthAssessment(health: .connectingOrUnknown, reasons: [.noValidAddress])
+        )
+        let degradedWiFi = makeManaged(bsdName: "en0", kind: .wifi, health: .degraded, rttMs: 280, jitterMs: 12, lossPercent: 0, isDefault: true, isMetered: false)
+
+        let report = scheduler.evaluate(interfaces: [unconfiguredThunderbolt, degradedWiFi], policy: .disallowed)
+        XCTAssertEqual(report.preferredInterfaceBSD, "en0")
+        XCTAssertNil(report.secondaryInterfaceBSD)
+        XCTAssertEqual(report.evaluations.first(where: { $0.bsdName == "en1" })?.recommendation, .avoidPath)
+        XCTAssertEqual(report.evaluations.first(where: { $0.bsdName == "en1" })?.score, 0)
+    }
+
     private func makeManaged(
         bsdName: String,
         kind: InterfaceKind,

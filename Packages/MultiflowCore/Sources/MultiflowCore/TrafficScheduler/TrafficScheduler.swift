@@ -159,10 +159,16 @@ public struct TrafficScheduler: Sendable {
             return (state, 0, zero, reasons, false, true)
         }
 
-        // Disconnected, unreachable, or captive portal interfaces are ineligible
+        // Disconnected, unreachable, captive portal, or unconfigured (no usable IP / route) interfaces are ineligible
         let health = state.health.health
-        if health == .disconnected || health == .unreachable || health == .captivePortalSuspected {
-            reasons.append("Interface is \(health.displayLabel.lowercased()): \(state.health.summaryText)")
+        let hasUsableIP = state.info.addresses.contains { !$0.isLinkLocal }
+        let lacksL3Connectivity = !hasUsableIP || state.health.reasons.contains(.noValidAddress) || state.health.reasons.contains(.routeUnavailable) || state.health.reasons.contains(.interfaceInactive)
+
+        if health == .disconnected || health == .unreachable || health == .captivePortalSuspected || lacksL3Connectivity {
+            let detail = lacksL3Connectivity && (health != .disconnected && health != .unreachable)
+                ? "Interface lacks usable IP address or route: \(state.health.summaryText)"
+                : "Interface is \(health.displayLabel.lowercased()): \(state.health.summaryText)"
+            reasons.append(detail)
             let zero = ScoreBreakdown(
                 latencyScore: 0,
                 jitterScore: 0,
