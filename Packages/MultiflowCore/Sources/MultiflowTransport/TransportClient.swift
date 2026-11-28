@@ -280,7 +280,11 @@ public actor TransportClient {
 
         let clock = ContinuousClock()
         let transferStart = clock.now
+        let initialPlannedCount = UInt64(workItems.count)
         var unacknowledged: Set<UInt64> = Set(workItems.map(\.streamSequence))
+        var failedAtLeastOnce: Set<UInt64> = []
+        var recoveredSet: Set<UInt64> = []
+        var retransmittedCount: UInt64 = 0
 
         var pending = workItems
         var attemptsRemaining: [UInt64: Int] = Dictionary(uniqueKeysWithValues: workItems.map { ($0.streamSequence, maxRetriesPerFrame + 1) })
@@ -433,6 +437,9 @@ public actor TransportClient {
             for (item, ok, _, _) in results where ok {
                 batchSuccesses.insert(item.streamSequence)
                 unacknowledged.remove(item.streamSequence)
+                if failedAtLeastOnce.contains(item.streamSequence) {
+                    recoveredSet.insert(item.streamSequence)
+                }
             }
 
             var seenInNextRound = Set<UInt64>()
@@ -449,15 +456,17 @@ public actor TransportClient {
                     nextRound.append(item)
                     continue
                 }
+                failedAtLeastOnce.insert(item.streamSequence)
                 let rem = (attemptsRemaining[item.streamSequence] ?? 1) - 1
                 attemptsRemaining[item.streamSequence] = rem
                 if rem > 0 {
+                    retransmittedCount += 1
                     seenInNextRound.insert(item.streamSequence)
                     nextRound.append(item)
                 }
             }
 
-            recoveryStateLabel = hadFailoverOrRetry ? "Recovered via Alternate Path Retry" : "Nominal"
+            recoveryStateLabel = hadFailoverOrRetry ? "Recovered via Alternate Path Retry (\(recoveredSet.count) recovered)" : "Nominal"
             pending = nextRound
         }
 
@@ -469,7 +478,13 @@ public actor TransportClient {
         let duration = transferStart.duration(to: clock.now)
         let durationMs = Double(duration.components.seconds) * 1000.0 + Double(duration.components.attoseconds) / 1e15
 
-        let snap = await refreshTelemetry(lastDurationMs: durationMs)
+        let snap = await refreshTelemetry(
+            lastDurationMs: durationMs,
+            initialFramesPlanned: initialPlannedCount,
+            retransmittedFrames: retransmittedCount,
+            recoveredFrames: UInt64(recoveredSet.count),
+            unrecoverableFrames: UInt64(unacknowledged.count)
+        )
         if !unacknowledged.isEmpty {
             recordError("Transfer finished with \(unacknowledged.count) missing frames")
             throw TransportClientError.transferIncomplete(missingFrames: unacknowledged.count)
@@ -552,7 +567,11 @@ public actor TransportClient {
     @discardableResult
     private func refreshTelemetry(
         lastDurationMs: Double?,
-        overrideSessionState: TransportSessionState? = nil
+        overrideSessionState: TransportSessionState? = nil,
+        initialFramesPlanned: UInt64 = 0,
+        retransmittedFrames: UInt64 = 0,
+        recoveredFrames: UInt64 = 0,
+        unrecoverableFrames: UInt64 = 0
     ) async -> TransportMetricsSnapshot {
         let pathMetrics = await collectPathMetrics()
         let relayStats = await relayStatsIfAvailable()
@@ -610,6 +629,10 @@ public actor TransportClient {
             totalFramesSent: totalSent,
             totalFramesReceived: relayStats?.receivedFrames ?? totalSent - totalDropped,
             totalFramesDropped: totalDropped,
+            initialFramesPlanned: initialFramesPlanned,
+            retransmittedFrames: retransmittedFrames,
+            recoveredFrames: recoveredFrames,
+            unrecoverableFrames: unrecoverableFrames,
             totalBytesDelivered: totalDeliveredBytes,
             duplicateFramesDropped: relayStats?.duplicatesDropped ?? 0,
             replayFramesRejected: (relayStats?.replayFramesRejected ?? 0) + clientReplays,

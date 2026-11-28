@@ -16,7 +16,14 @@ public struct SimulatedBenchmarkScenarioResult: Identifiable, Codable, Sendable,
     public let perPathThroughputBytesPerSecond: [UInt8: Double]
     public let framesSent: UInt64
     public let framesDropped: UInt64
+    public let initialFramesPlanned: UInt64
+    public let retransmittedFrames: UInt64
+    public let recoveredFrames: UInt64
+    public let unrecoverableFrames: UInt64
+    /// Fraction of raw wire attempts dropped transiently before retransmission recovery (`framesDropped / framesSent`).
     public let lossRatio: Double
+    /// Final application payload loss ratio after recovery (`unrecoverableFrames / initialFramesPlanned`; 0.0 when matched byte-for-byte).
+    public let applicationLossRatio: Double
     public let outOfOrderFramesReordered: UInt64
     public let duplicateFramesDropped: UInt64
     public let replayFramesRejected: UInt64
@@ -38,7 +45,12 @@ public struct SimulatedBenchmarkScenarioResult: Identifiable, Codable, Sendable,
         perPathThroughputBytesPerSecond: [UInt8: Double],
         framesSent: UInt64,
         framesDropped: UInt64,
+        initialFramesPlanned: UInt64 = 0,
+        retransmittedFrames: UInt64 = 0,
+        recoveredFrames: UInt64 = 0,
+        unrecoverableFrames: UInt64 = 0,
         lossRatio: Double? = nil,
+        applicationLossRatio: Double? = nil,
         outOfOrderFramesReordered: UInt64,
         duplicateFramesDropped: UInt64,
         replayFramesRejected: UInt64 = 0,
@@ -59,7 +71,12 @@ public struct SimulatedBenchmarkScenarioResult: Identifiable, Codable, Sendable,
         self.perPathThroughputBytesPerSecond = perPathThroughputBytesPerSecond
         self.framesSent = framesSent
         self.framesDropped = framesDropped
+        self.initialFramesPlanned = initialFramesPlanned > 0 ? initialFramesPlanned : framesSent
+        self.retransmittedFrames = retransmittedFrames
+        self.recoveredFrames = recoveredFrames
+        self.unrecoverableFrames = unrecoverableFrames
         self.lossRatio = lossRatio ?? (framesSent > 0 ? Double(framesDropped) / Double(framesSent) : 0)
+        self.applicationLossRatio = applicationLossRatio ?? (verifiedByteForByteMatch ? 0.0 : (self.initialFramesPlanned > 0 ? Double(unrecoverableFrames) / Double(self.initialFramesPlanned) : 0.0))
         self.outOfOrderFramesReordered = outOfOrderFramesReordered
         self.duplicateFramesDropped = duplicateFramesDropped
         self.replayFramesRejected = replayFramesRejected
@@ -199,7 +216,12 @@ public enum MultipathBenchmarkRunner {
             perPathThroughputBytesPerSecond: last.perPathThroughputBytesPerSecond,
             framesSent: last.framesSent,
             framesDropped: last.framesDropped,
+            initialFramesPlanned: last.initialFramesPlanned,
+            retransmittedFrames: last.retransmittedFrames,
+            recoveredFrames: last.recoveredFrames,
+            unrecoverableFrames: last.unrecoverableFrames,
             lossRatio: last.lossRatio,
+            applicationLossRatio: runs.allSatisfy(\.verifiedByteForByteMatch) ? 0.0 : last.applicationLossRatio,
             outOfOrderFramesReordered: last.outOfOrderFramesReordered,
             duplicateFramesDropped: last.duplicateFramesDropped,
             replayFramesRejected: last.replayFramesRejected,
@@ -301,7 +323,12 @@ public enum MultipathBenchmarkRunner {
             perPathThroughputBytesPerSecond: perPathRates,
             framesSent: metrics.totalFramesSent,
             framesDropped: totalDrops,
+            initialFramesPlanned: metrics.initialFramesPlanned,
+            retransmittedFrames: metrics.retransmittedFrames,
+            recoveredFrames: metrics.recoveredFrames,
+            unrecoverableFrames: matched ? 0 : metrics.unrecoverableFrames,
             lossRatio: metrics.totalFramesSent > 0 ? Double(totalDrops) / Double(metrics.totalFramesSent) : 0,
+            applicationLossRatio: matched ? 0.0 : metrics.applicationLossRatio,
             outOfOrderFramesReordered: metrics.outOfOrderFramesReordered,
             duplicateFramesDropped: metrics.duplicateFramesDropped,
             replayFramesRejected: metrics.replayFramesRejected,

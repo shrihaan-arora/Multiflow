@@ -155,6 +155,10 @@ public struct TransportMetricsSnapshot: Codable, Sendable, Equatable {
     public let totalFramesSent: UInt64
     public let totalFramesReceived: UInt64
     public let totalFramesDropped: UInt64
+    public let initialFramesPlanned: UInt64
+    public let retransmittedFrames: UInt64
+    public let recoveredFrames: UInt64
+    public let unrecoverableFrames: UInt64
     public let totalBytesDelivered: UInt64
     public let duplicateFramesDropped: UInt64
     public let replayFramesRejected: UInt64
@@ -169,6 +173,14 @@ public struct TransportMetricsSnapshot: Codable, Sendable, Equatable {
     public let updatedAt: Date
     public let experimentalNotice: String
 
+    public var transientDropRatio: Double {
+        totalFramesSent > 0 ? Double(totalFramesDropped) / Double(totalFramesSent) : 0
+    }
+
+    public var applicationLossRatio: Double {
+        initialFramesPlanned > 0 ? Double(unrecoverableFrames) / Double(initialFramesPlanned) : 0
+    }
+
     public init(
         sessionId: UInt64? = nil,
         sessionState: TransportSessionState = .idle,
@@ -181,6 +193,10 @@ public struct TransportMetricsSnapshot: Codable, Sendable, Equatable {
         totalFramesSent: UInt64 = 0,
         totalFramesReceived: UInt64 = 0,
         totalFramesDropped: UInt64 = 0,
+        initialFramesPlanned: UInt64 = 0,
+        retransmittedFrames: UInt64 = 0,
+        recoveredFrames: UInt64 = 0,
+        unrecoverableFrames: UInt64 = 0,
         totalBytesDelivered: UInt64 = 0,
         duplicateFramesDropped: UInt64 = 0,
         replayFramesRejected: UInt64 = 0,
@@ -206,6 +222,10 @@ public struct TransportMetricsSnapshot: Codable, Sendable, Equatable {
         self.totalFramesSent = totalFramesSent
         self.totalFramesReceived = totalFramesReceived
         self.totalFramesDropped = totalFramesDropped
+        self.initialFramesPlanned = initialFramesPlanned
+        self.retransmittedFrames = retransmittedFrames
+        self.recoveredFrames = recoveredFrames
+        self.unrecoverableFrames = unrecoverableFrames
         self.totalBytesDelivered = totalBytesDelivered
         self.duplicateFramesDropped = duplicateFramesDropped
         self.replayFramesRejected = replayFramesRejected

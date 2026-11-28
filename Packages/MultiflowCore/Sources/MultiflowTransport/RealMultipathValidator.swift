@@ -48,6 +48,7 @@ public struct MultipathValidationScenarioEntry: Identifiable, Codable, Sendable,
     public let completionTimeMilliseconds: Double?
     public let aggregateThroughputBytesPerSecond: Double?
     public let perPathThroughputBytesPerSecond: [String: Double]
+    public let interfaceCounterDeltaBytes: [String: UInt64]
     public let averageRTTMilliseconds: Double?
     public let frameLossRatio: Double?
     public let outOfOrderFramesReordered: UInt64?
@@ -64,6 +65,7 @@ public struct MultipathValidationScenarioEntry: Identifiable, Codable, Sendable,
         completionTimeMilliseconds: Double? = nil,
         aggregateThroughputBytesPerSecond: Double? = nil,
         perPathThroughputBytesPerSecond: [String: Double] = [:],
+        interfaceCounterDeltaBytes: [String: UInt64] = [:],
         averageRTTMilliseconds: Double? = nil,
         frameLossRatio: Double? = nil,
         outOfOrderFramesReordered: UInt64? = nil,
@@ -79,6 +81,7 @@ public struct MultipathValidationScenarioEntry: Identifiable, Codable, Sendable,
         self.completionTimeMilliseconds = completionTimeMilliseconds
         self.aggregateThroughputBytesPerSecond = aggregateThroughputBytesPerSecond
         self.perPathThroughputBytesPerSecond = perPathThroughputBytesPerSecond
+        self.interfaceCounterDeltaBytes = interfaceCounterDeltaBytes
         self.averageRTTMilliseconds = averageRTTMilliseconds
         self.frameLossRatio = frameLossRatio
         self.outOfOrderFramesReordered = outOfOrderFramesReordered
@@ -318,6 +321,10 @@ public enum RealMultipathValidator {
             maxMeteredTrafficShare: 0.50
         )
 
+        let mibReader = SystemMIBCounterReader()
+        let beforeCounters = (try? await mibReader.readCounters()) ?? []
+        let beforeByBSD = Dictionary(uniqueKeysWithValues: beforeCounters.map { ($0.bsdName, $0.bytesSent + $0.bytesReceived) })
+
         let client = TransportClient(configuration: config, origin: .remoteRelayInterfacePinned, relay: nil)
         do {
             for (pid, label, bsd, metered) in interfaces {
@@ -339,6 +346,14 @@ public enum RealMultipathValidator {
             let snap = try await client.sendPayload(payload, maxRetriesPerFrame: 4)
             await client.closeSession()
 
+            let afterCounters = (try? await mibReader.readCounters()) ?? []
+            var counterDeltas: [String: UInt64] = [:]
+            for c in afterCounters where interfaces.contains(where: { $0.2 == c.bsdName }) {
+                let prev = beforeByBSD[c.bsdName] ?? 0
+                let cur = c.bytesSent + c.bytesReceived
+                counterDeltas[c.bsdName] = cur >= prev ? (cur - prev) : 0
+            }
+
             let durationMs = max(0.1, snap.lastTransferDurationMilliseconds ?? 1.0)
             var perPathRates: [String: Double] = [:]
             for p in snap.paths {
@@ -359,6 +374,7 @@ public enum RealMultipathValidator {
                 completionTimeMilliseconds: durationMs,
                 aggregateThroughputBytesPerSecond: snap.aggregateThroughputBytesPerSecond,
                 perPathThroughputBytesPerSecond: perPathRates,
+                interfaceCounterDeltaBytes: counterDeltas,
                 averageRTTMilliseconds: avgRTT,
                 frameLossRatio: loss,
                 outOfOrderFramesReordered: snap.outOfOrderFramesReordered,
