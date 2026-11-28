@@ -11,6 +11,10 @@ let package = Package(
             name: "MultiflowCore",
             targets: ["MultiflowCore"]
         ),
+        .library(
+            name: "MultiflowTransport",
+            targets: ["MultiflowTransport"]
+        ),
         .executable(
             name: "multiflow-validate",
             targets: ["MultiflowValidate"]
@@ -29,6 +33,17 @@ let package = Package(
                 .linkedFramework("IOKit")
             ]
         ),
+        .target(
+            name: "MultiflowTransport",
+            dependencies: ["MultiflowCore"],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ],
+            linkerSettings: [
+                .linkedFramework("Network"),
+                .linkedFramework("CryptoKit")
+            ]
+        ),
         .executableTarget(
             name: "MultiflowValidate",
             dependencies: ["MultiflowCore"],
@@ -39,6 +54,13 @@ let package = Package(
         .testTarget(
             name: "MultiflowCoreTests",
             dependencies: ["MultiflowCore"],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
+        .testTarget(
+            name: "MultiflowTransportTests",
+            dependencies: ["MultiflowTransport", "MultiflowCore"],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]
