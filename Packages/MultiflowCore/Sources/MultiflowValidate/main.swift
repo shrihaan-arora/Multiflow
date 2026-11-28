@@ -1,9 +1,10 @@
 import Foundation
 import MultiflowCore
+import MultiflowTransport
 
-/// Read-only hardware validation runner for Milestone 5.
-/// Supports human-readable output, `--json` structured reporting, `--allow-cellular-probe` opt-in,
-/// `--passive-only`, and `--watch <seconds>` transition observation.
+/// Read-only hardware validation runner (Milestone 5) and opt-in multipath relay validator (Milestone 10).
+/// Supports human-readable output, `--json`, `--allow-cellular-probe`, `--passive-only`, `--watch <seconds>`,
+/// and `--multipath-lab [--relay-host H --relay-port P --relay-key-hex K --psk-hex PSK]`.
 @main
 struct MultiflowValidateCLI {
     struct ValidationCheckReport: Codable, Sendable {
@@ -65,6 +66,11 @@ struct MultiflowValidateCLI {
         let jsonMode = args.contains("--json")
         let watchSeconds = parseWatchSeconds(args: args)
 
+        if args.contains("--multipath-lab") {
+            await runMultipathLabCLI(args: args, allowCellularProbe: allowCellularProbe, jsonMode: jsonMode)
+            return
+        }
+
         let probePolicy = ProbePolicy(
             passiveIntervalSeconds: 1.0,
             activeProbingEnabled: !skipActiveProbes,
@@ -125,6 +131,66 @@ struct MultiflowValidateCLI {
             } else {
                 print("Validation failed: \(error.localizedDescription)")
             }
+        }
+    }
+
+    private static func parseArg(_ flag: String, args: [String]) -> String? {
+        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+        return args[idx + 1]
+    }
+
+    private static func runMultipathLabCLI(
+        args: [String],
+        allowCellularProbe: Bool,
+        jsonMode: Bool
+    ) async {
+        let relayHost = parseArg("--relay-host", args: args)
+        let relayPort = parseArg("--relay-port", args: args).flatMap(UInt16.init) ?? 5895
+        let relayKeyHex = parseArg("--relay-key-hex", args: args)
+        let pskHex = parseArg("--psk-hex", args: args)
+        let payloadBytes = parseArg("--payload-bytes", args: args).flatMap(Int.init) ?? 48_000
+        let includeSim = !args.contains("--no-simulated-baseline")
+
+        let target: RemoteRelayTargetConfig?
+        if let relayHost, let relayKeyHex {
+            target = RemoteRelayTargetConfig(
+                host: relayHost,
+                port: relayPort,
+                relayIdentityPublicKeyHex: relayKeyHex,
+                pskHex: pskHex,
+                payloadBytes: payloadBytes,
+                allowCellularOptIn: allowCellularProbe,
+                includeSimulatedBaseline: includeSim
+            )
+        } else {
+            target = nil
+        }
+
+        let report = await RealMultipathValidator.runValidation(
+            target: target,
+            allowCellularOptIn: allowCellularProbe,
+            payloadBytes: payloadBytes,
+            includeSimulatedBaseline: includeSim
+        )
+
+        if jsonMode {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? encoder.encode(report) {
+                print(String(decoding: data, as: UTF8.self))
+            }
+        } else {
+            print("=== Multiflow Milestone 10 Multipath Validation Report ===")
+            print("Timestamp: \(report.timestamp) | Wi-Fi: \(report.wifiInterfaceBSD ?? "None") | iPhone USB: \(report.usbTetherInterfaceBSD ?? "None")")
+            print("Cellular Opt-In: \(report.cellularOptIn) | Remote Relay Configured: \(report.relayConfigured)\n")
+            for scenario in report.scenarios {
+                let aggStr = scenario.aggregateThroughputBytesPerSecond.map { String(format: "%.0f KB/s", $0 / 1024.0) } ?? "n/a"
+                let durStr = scenario.completionTimeMilliseconds.map { String(format: "%.1f ms", $0) } ?? "n/a"
+                let rttStr = scenario.averageRTTMilliseconds.map { String(format: "%.1f ms", $0) } ?? "n/a"
+                print("[\(scenario.status.rawValue)] (\(scenario.origin.displayLabel)) \(scenario.scenarioName)")
+                print("  Duration=\(durStr) Aggregate=\(aggStr) AvgRTT=\(rttStr) | \(scenario.notes)")
+            }
+            print("\nRemaining User Action: \(report.remainingUserAction)")
         }
     }
 

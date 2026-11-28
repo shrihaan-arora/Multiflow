@@ -46,7 +46,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "MultiflowValidate",
-            dependencies: ["MultiflowCore"],
+            dependencies: ["MultiflowCore", "MultiflowTransport"],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]
