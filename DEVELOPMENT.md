@@ -13,27 +13,32 @@
 xcodebuild -project Multiflow.xcodeproj -scheme Multiflow -configuration Debug build
 ```
 
-### 2. Run Full Automated Test Suite (`MultiflowCoreTests` + `MultiflowTransportTests`)
+### 2. Run Full Automated Test Suite (`MultiflowCoreTests` + `MultiflowTransportTests` + `multiflow-relay`)
 
 ```bash
+cd Relay/multiflow-relay && cargo test && cargo build --release && cd ../..
 swift test --package-path Packages/MultiflowCore
 ```
 
-Runs all unit tests, mocked hardware lifecycle scenarios, AEAD tamper/reassembly checks, local `127.0.0.1` UDP loopback relay E2E, and the deterministic simulated benchmark comparison suite.
+Runs `MultiflowCoreTests`, `MultiflowTransportTests` (including MITM/PSK/replay security tests and live UDP interop with the compiled `multiflow-relay` binary), and Rust relay unit tests.
 
-### 3. Run Physical Network Validation Tool (`multiflow-validate`)
+### 3. Run Physical Network & Multipath Validation (`multiflow-validate`)
 
-Default safe mode (passive counters + unmetered Wi-Fi probe, cellular probing off):
+Milestone 5 read-only check (passive counters + unmetered Wi-Fi probe):
 ```bash
 swift run --package-path Packages/MultiflowCore multiflow-validate
 ```
 
-Structured JSON report with explicit cellular probe opt-in and transition watch window (run once iPhone USB-C Personal Hotspot is connected):
+Milestone 10 multipath comparison runner against a deployed Linux relay (explicit cellular opt-in required for iPhone USB):
 ```bash
-swift run --package-path Packages/MultiflowCore multiflow-validate --json --allow-cellular-probe --watch 10
+swift run --package-path Packages/MultiflowCore multiflow-validate --multipath-lab \
+  --relay-host <LINUX_RELAY_IP> --relay-port 5895 \
+  --relay-key-hex <ED25519_PUB_HEX> --psk-hex <PSK_HEX> \
+  --allow-cellular-probe --json
 ```
 
-### 4. Local Relay & Simulated Multipath Lab
+### 4. Linux Relay Setup & Local Interoperability
 
-- **Automated Loopback Relay Test:** Runs `TransportRelay.startLocalLoopbackUDPRelay(port: 0)` on `127.0.0.1` during `MultiflowTransportE2ETests.testLocalLoopbackUDPRelayEndToEnd`.
-- **In-App Opt-In Lab:** Open `Multiflow.app` → **Settings** → toggle **Enable Isolated Multipath Transport Proof of Concept** (or enable inside **Scheduling**), then run a simulated transfer or comparison benchmark.
+See [`Relay/multiflow-relay/README.md`](Relay/multiflow-relay/README.md) for Linux installation, key generation (`multiflow-relay keygen`), `systemd` service setup, and `ufw`/`nftables` firewall hardening.
+
+- **In-App Opt-In Lab:** Open `Multiflow.app` → **Settings** → toggle **Enable Isolated Multipath Transport Proof of Concept** (or enable inside **Scheduling**) to run isolated lab transfers, comparison benchmarks, and readiness checks.

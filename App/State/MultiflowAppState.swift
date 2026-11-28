@@ -90,11 +90,12 @@ public final class MultiflowAppState {
     public private(set) var isProbing: Bool = false
     public private(set) var statusBannerMessage: String?
 
-    // Experimental Milestone 7 Multipath Transport Lab (strictly opt-in, disabled by default)
+    // Experimental Milestones 7-10 Multipath Transport Lab (strictly opt-in, disabled by default)
     public var isExperimentalTransportEnabled: Bool = false
     public private(set) var isRunningExperimentalTransfer: Bool = false
     public private(set) var experimentalTransportMetrics: TransportMetricsSnapshot = TransportMetricsSnapshot()
     public private(set) var experimentalBenchmarkResults: [SimulatedBenchmarkScenarioResult] = []
+    public private(set) var experimentalMultipathReport: RealMultipathValidationReport?
     public private(set) var lastExperimentByteMatch: Bool?
 
     private let connectionManager: ConnectionManager
@@ -255,10 +256,18 @@ public final class MultiflowAppState {
             experimentalRelay = nil
             experimentalTransportMetrics = TransportMetricsSnapshot()
             experimentalBenchmarkResults = []
+            experimentalMultipathReport = nil
             lastExperimentByteMatch = nil
         } else {
             let relay = TransportRelay(configuration: .simulatedLabDefault)
-            let client = TransportClient(configuration: .simulatedLabDefault, origin: .simulated, relay: relay)
+            let clientConfig = TransportConfiguration(
+                mode: .simulatedMultipathLab,
+                schedulingMode: .latencyWeightedAggregate,
+                relayIdentityPublicKey: relay.identityPublicKeyRaw,
+                requireRelayAuthentication: true,
+                allowMeteredPaths: true
+            )
+            let client = TransportClient(configuration: clientConfig, origin: .simulated, relay: relay)
             let wifiSim = SimulatedTransportPath(
                 pathId: 1,
                 label: "Simulated Wi-Fi",
@@ -315,6 +324,19 @@ public final class MultiflowAppState {
         } catch {
             statusBannerMessage = "Benchmark failed: \(error.localizedDescription)"
         }
+    }
+
+    public func runMultipathValidationReadinessCheck() async {
+        guard isExperimentalTransportEnabled, !isRunningExperimentalTransfer else { return }
+        isRunningExperimentalTransfer = true
+        defer { isRunningExperimentalTransfer = false }
+
+        experimentalMultipathReport = await RealMultipathValidator.runValidation(
+            target: nil,
+            allowCellularOptIn: cellularPolicy != .disallowed && probePolicy.allowMeteredProbing,
+            payloadBytes: 24_000,
+            includeSimulatedBaseline: false
+        )
     }
 
     // MARK: - Computed View Helpers

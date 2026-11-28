@@ -151,7 +151,7 @@ public struct SettingsView: View {
                 // 4. Experimental Features (Disabled by Default)
                 MultiflowCard {
                     VStack(alignment: .leading, spacing: 10) {
-                        Label("Experimental Multipath Transport Lab (Milestone 7)", systemImage: "flask")
+                        Label("Experimental Multipath Transport Lab (Milestones 7–10)", systemImage: "flask")
                             .font(.headline)
 
                         Toggle(
@@ -162,7 +162,7 @@ public struct SettingsView: View {
                             )
                         )
 
-                        Text("Disabled by default. Runs isolated simulated / local loopback framing experiments inside Scheduling without modifying macOS routing tables or system traffic.")
+                        Text("Disabled by default. Runs isolated authenticated multipath framing, Ed25519 relay pinning, replay defense, and physical readiness checks inside Scheduling without modifying macOS routing tables or system traffic.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

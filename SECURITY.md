@@ -12,13 +12,19 @@
 - Cellular / metered (`iPhone USB`, `.cellular`, `isExpensive`, `isConstrained`) active probes and data-plane path scheduling are **disabled by default (`allowMeteredProbing = false`, `allowMeteredPaths = false`, `CellularDataPolicy = .disallowed`)**.
 - Milestone 7 `MultiflowTransport` starts in `.disabled` mode and never redirects normal OS internet traffic.
 
-## 3. Transport Cryptographic Standards (Milestone 6–7)
+## 3. Transport Cryptographic & Hardening Standards (Milestones 6–9)
 
-- **No Custom Cryptography:** Uses Apple **CryptoKit**:
-  - `Curve25519.KeyAgreement` (X25519 ephemeral ECDH session setup)
-  - `HKDF<SHA256>` with domain-separated directional keys & nonce salts
-  - `ChaChaPoly` (ChaCha20-Poly1305 AEAD, RFC 8439) authenticating the full 32-byte wire header as AAD alongside deterministic sequence-indexed 12-byte nonces
-- Replay and duplicate frame resistance via monotonic 64-bit sequence numbers and bounded sliding `ReassemblyBuffer` checks.
+- **Maintained Cryptographic Libraries Only:**
+  - macOS client (`MultiflowTransport`): Apple **CryptoKit** (`Curve25519.Signing`, `Curve25519.KeyAgreement`, `HKDF<SHA256>`, `HMAC<SHA256>`, `ChaChaPoly`).
+  - Linux relay (`Relay/multiflow-relay`): Maintained RustCrypto & Dalek crates (`ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`, `hmac`, `sha2`, `subtle`).
+- **Authenticated Handshake (MITM & Downgrade Resistance):**
+  - Client pins the relay's 32-byte `Ed25519` public identity key (`relayIdentityPublicKey`).
+  - Relay signs the canonical transcript (`Multiflow-Relay-Auth-v2 || ClientHello || RelayAck`) and proves key possession via `HMAC-SHA256` key confirmation (`Multiflow-Confirm-v2`), rejecting stale timestamps (`±300s`), replayed `clientNonce` values, and mismatched PSK or client signatures.
+- **Unique Nonces & Replay Protection:**
+  - Wire v2 headers (`40 bytes`, full header authenticated as AEAD AAD) separate strictly monotonic per-key `packetSequence` (used in `salt(4) || packetSequence(8)` nonces, incremented cleanly on every retransmission) from logical `streamSequence`.
+  - Incoming encrypted frames (`data`, `heartbeat`, `ack`, `control`) are verified by AEAD first and filtered through a 2048-bit sliding bitmap `ReplayWindow` before touching stream buffers.
+- **DoS & Resource Bounds:**
+  - Enforces 1380-byte datagram MTU limit, bounded `ReassemblyBuffer` frame and byte caps (`maxBufferedBytes`), `maxActiveSessions`, per-IP handshake rate limiting on the Linux relay, and automatic idle session expiration.
 
 ## 4. Future Privileged Networking Requirements (Not Yet Implemented)
 
