@@ -2,63 +2,46 @@
 
 ## 1. System Architecture Overview
 
-Multiflow follows a strict separation between **Core Systems/Networking (`MultiflowCore`)** and **Presentation (`Multiflow` macOS App)**.
+Multiflow separates core telemetry (`MultiflowCore`), isolated multipath framing/transport (`MultiflowTransport`), and native presentation (`Multiflow.app`):
 
 ```text
-Multiflow (SwiftUI App, @MainActor)
-   │
-   ▼
-MultiflowCore (Swift 6 Package, Strict Concurrency)
-   ├── InterfaceDiscovery   (NWPathMonitor + SystemConfiguration + getifaddrs + CoreWLAN + IOKit + if_mib)
-   ├── RoutingManager       (Read-only BSD sysctl NET_RT_DUMP route table inspection)
-   ├── NetworkMonitor       (ifmibdata counter deltas + interface-pinned NWParameters.requiredInterface probes)
-   ├── ConnectionManager    (Phase 1 Milestone 3: Interface lifecycle & tether state coordination)
-   └── TrafficScheduler     (Phase 1 Milestone 3: Analytical/simulated path score)
+Multiflow (SwiftUI App, @MainActor @Observable)
+   ├── MultiflowCore (Phase 1 Monitoring & Read-Only Intelligence)
+   │      ├── InterfaceDiscovery   (NWPathMonitor + SystemConfiguration + CoreWLAN + IOKit + getifaddrs)
+   │      ├── RoutingManager       (Read-only BSD sysctl NET_RT_DUMP)
+   │      ├── NetworkMonitor       (ifmibdata deltas + NWParameters.requiredInterface probes)
+   │      ├── ConnectionManager    (Lifecycle transitions, health classifier, MultiflowState stream)
+   │      └── TrafficScheduler     (Read-only analytical path scoring)
+   └── MultiflowTransport (Milestone 7 Isolated PoC — Opt-In Only)
+          ├── FrameEncoder/Decoder  (32-byte AAD header + ChaCha20-Poly1305 via CryptoKit)
+          ├── TransportSession      (X25519 ECDH + HKDF-SHA256 key derivation)
+          ├── ReassemblyBuffer      (Bounded sliding sequence order + duplicate/gap handling)
+          ├── TransportPathScheduler (Data-plane weighted/failover/redundant path selector)
+          ├── TransportClient       (Multi-path splitting & retransmission coordinator)
+          └── TransportRelay        (Session verification, reassembly, 127.0.0.1 UDP loopback harness)
 ```
 
-Hardware/OS interactions sit behind Sendable protocols (`InterfaceDataSource`, `RouteTableReader`, `MIBCounterSource`, `PathProber`) so all classification, route parsing, throughput math, jitter/RTT statistics, and state logic can be verified deterministically in unit tests using mock snapshots without requiring a physical iPhone or specific CI runner hardware.
+---
+
+## 2. Multipath Bonding Design (Milestone 6)
+
+Full architecture rationale, alternatives considered (MPTCP vs. native QUIC vs. TCP vs. authenticated multi-path UDP tunnel), Mermaid diagrams, macOS `NEPacketTunnelProvider` entitlement requirements, and wire format specifications live in:
+
+- [`Documentation/MULTIPATH_BONDING_ARCHITECTURE.md`](Documentation/MULTIPATH_BONDING_ARCHITECTURE.md)
+- [`Documentation/MULTIPATH_PROTOCOL_SPEC.md`](Documentation/MULTIPATH_PROTOCOL_SPEC.md)
 
 ---
 
-## 2. Core Networking Concepts in Multiflow
+## 3. Networking Foundations & macOS Constraints
 
-### Multihoming & Network Interfaces
-A host is **multihomed** when it has two or more active network interfaces with assigned IP addresses (e.g., campus Wi-Fi and an iPhone USB-C CDC/NCM Ethernet gadget). Each interface is represented in the XNU kernel by an `ifnet` entry with an interface index (`if_index`), BSD name (`en*`, `utun*`, `lo0`), link-layer MTU, and flags (`IFF_UP`, `IFF_RUNNING`).
-
-*Important macOS behavior:* iPhone USB tethering presents as a **wired Ethernet (`nw_interface_type_wired` / `kSCNetworkInterfaceTypeEthernet`)** interface rather than `cellular`, though macOS propagates expense/constrained flags and SystemConfiguration/IOKit identifies the Apple USB tether hardware. Multiflow discovers interfaces dynamically rather than hardcoding BSD names like `en0` or `en5`.
-
-### Routing Tables & Default Gateways
-The kernel Routing Information Base (RIB) maps destination prefixes and netmasks to next-hop gateways (`RTF_GATEWAY`) and outbound interfaces (`rtm_index`).
-- On macOS, when both Wi-Fi and iPhone USB are connected, only the highest-priority service in Network Service Order holds the **unscoped default route** (`0.0.0.0/0` or `::/0` without `RTF_IFSCOPE`).
-- Secondary uplinks receive a **scoped default route** (`RTF_IFSCOPE`), meaning ordinary sockets do **not** send traffic over them unless explicitly bound (`IP_BOUND_IF` or `NWParameters.requiredInterface`).
-
-### IP Addressing & NAT
-Each uplink receives an independent private/CGNAT IP from its upstream router:
-- Campus Wi-Fi sits behind the university NAT/firewall (often subject to captive portals or port filtering).
-- iPhone USB tethering sits behind iOS's local USB NAT and the carrier's CGNAT.
-
-### TCP Connection Identity (4-Tuple) & UDP
-Every TCP connection is uniquely identified by `(source IP, source port, destination IP, destination port)`. If packets from a single TCP flow were sent across two interfaces with different public source IPs, remote servers would reject or reset the unrecognized packets. Similarly, stateless UDP flows arriving from a changed source IP break NAT state tracking on arbitrary internet servers.
-
-### RTT, Jitter, Packet Loss, Bandwidth vs. Throughput & Congestion Control
-- **Bandwidth (Capacity):** Maximum theoretical/achievable bit rate of a link (distinct from PHY rate like Wi-Fi `transmitRate`).
-- **Throughput:** Actual payload bytes successfully transferred per unit time. Passive byte counters (`if_data64`) measure *observed interface throughput*, not capacity.
-- **RTT (Round-Trip Time):** Time for a packet and its acknowledgment to traverse the path.
-- **Jitter:** Statistical variance / smoothed absolute inter-packet delay variation (RFC 3550 EWMA) on an interface.
-- **Packet Loss:** Ratio of unacknowledged probes/packets to transmitted probes.
-- **Congestion Control:** Algorithms (CUBIC, BBR, NewReno) infer bottleneck capacity from RTT inflation and packet loss; naive packet striping across paths with mismatched RTT/jitter causes out-of-order arrivals that trigger spurious TCP retransmissions and cwnd collapse.
-
-### MTU, Encapsulation, Tunneling, VPN & Multipath TCP
-- **MTU:** Maximum Transmission Unit (typically 1500 bytes on Wi-Fi/Ethernet, often lower ~1420–1450 over cellular/tunneled links). Encapsulating packets adds outer IP/UDP/crypto headers and reduces inner payload MTU.
-- **Load Balancing vs. Failover vs. True Bonding:**
-  - **Failover:** Moving new connections (or re-establishing tunnels) to a healthy backup link when the primary degrades.
-  - **Per-Connection Load Balancing:** Assigning *different* 4-tuple flows across different interfaces concurrently (achievable locally without a remote server, e.g., multi-connection downloads).
-  - **True Bonding:** Splitting a *single* logical stream or system-wide virtual interface (`utun` via `NEPacketTunnelProvider`) across multiple uplinks, encapsulating over UDP/QUIC tunnels, and reassembling out-of-order packets on a **remote coordination server** with a single stable public IP. *(MPTCP natively solves this at TCP layer via `nw_multipath_service_t`, but requires server-side MPTCP support absent on the general internet.)*
+- **iPhone USB Classification:** macOS surfaces USB-C iPhone tethering as `wiredEthernet` (`kSCNetworkInterfaceTypeEthernet`) with scoped secondary default routes (`RTF_IFSCOPE`) rather than `cellular`. Multiflow identifies it dynamically via SystemConfiguration + IOKit USB properties without hardcoding BSD names like `en0`/`en5`.
+- **Single-Stream IP 4-Tuple Constraint:** Standard TCP/UDP sockets bind to one source IP per uplink NAT/CGNAT; combining links without a remote relay cannot accelerate a single TCP flow across arbitrary internet servers.
+- **Unconfigured Bridges on Apple Silicon:** Thunderbolt/Ethernet bridge ports (`en1`–`en4`) can appear `IFF_UP | IFF_RUNNING` with zero IP addresses; `TrafficScheduler` explicitly rejects any candidate lacking usable L3 connectivity.
 
 ---
 
-## 3. Phase Boundaries
+## 4. Phase Boundaries
 
-- **Phase 1 (Current):** Unsandboxed prototype for discovery, read-only routing table inspection, passive `if_mib` byte-delta throughput, interface-pinned probes, and an analytical scheduler. Zero system route mutation, zero tunneling, zero packet interception.
-- **Phase 2:** Live health scoring, automatic failover advisor, and optional opt-in local proxy for per-connection scheduling.
-- **Phase 3+:** Evaluate App Sandbox + `NEPacketTunnelProvider` System Extension paired with a remote Multiflow aggregation server.
+- **Milestones 0–5 (Monitoring & Validation):** Unsandboxed Phase 1 read-only intelligence; zero OS route modification or packet interception.
+- **Milestone 6–7 (Architecture & Isolated PoC):** Validated ChaCha20-Poly1305 multipath framing, sequence reordering, and local loopback relay without altering normal OS internet traffic.
+- **Future Phases (Not Started):** Paid Apple Developer `NEPacketTunnelProvider` System Extension + remote Linux VPS relay deployment.

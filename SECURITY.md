@@ -1,22 +1,28 @@
 # Multiflow Security & Privacy Policy
 
-## Privacy-First Local Processing
+## 1. Privacy-First Local Telemetry
 
-- All interface discovery, routing table inspection, throughput counter reading, and health telemetry remain **100% local** on the user's Mac.
-- Multiflow includes zero analytics SDKs, zero cloud telemetry, and zero third-party networking dependencies.
-- Never commit or log personal public IP addresses, MAC hardware addresses in shared diagnostics, device UDIDs, Wi-Fi passwords, or credentials.
+- All interface discovery, routing table inspection, `if_mib` counter polling, and health telemetry stay strictly local.
+- Zero third-party analytics, zero cloud reporting, and zero embedded credentials or relay secrets in source code.
+- Validation tooling (`multiflow-validate`) redacts personal IP addresses (`present_redacted`) and omits UDIDs/MACs by default.
 
-## Phase 1 Privilege & Sandbox Posture
+## 2. Cellular Data & Active Control Safeguards
 
-- **Unsandboxed Development Prototype:** Phase 1 runs as a standard user-space macOS application without root privileges, without kernel extensions, and without modifying system routing tables, DNS settings, or firewall rules.
-- **Why Unsandboxed First:** Validating raw Darwin `sysctl` routing table dumps (`NET_RT_DUMP`), interface MIBs (`IFMIB_IFDATA`), `SystemConfiguration` dynamic store keys, and `CoreWLAN` metadata without sandbox entitlement friction first ensures accurate baseline API behavior before introducing App Sandbox (`com.apple.security.app-sandbox`) and hardened entitlements in later phases.
+- Passive `IFMIB_IFDATA` counter monitoring consumes zero network bytes and is the default mode.
+- Cellular / metered (`iPhone USB`, `.cellular`, `isExpensive`, `isConstrained`) active probes and data-plane path scheduling are **disabled by default (`allowMeteredProbing = false`, `allowMeteredPaths = false`, `CellularDataPolicy = .disallowed`)**.
+- Milestone 7 `MultiflowTransport` starts in `.disabled` mode and never redirects normal OS internet traffic.
 
-## Cellular Data Protection
+## 3. Transport Cryptographic Standards (Milestone 6–7)
 
-- Passive monitoring (`IFMIB_IFDATA` local counter polling) is the **default** and consumes zero network bytes.
-- Active bandwidth capacity benchmarks over cellular / iPhone USB tethering are **disabled by default** and must never run silently.
-- Lightweight interface-pinned probes (`PathProber`) require explicit opt-in for expensive/cellular-backed interfaces (`.iPhoneUSB`, `.cellular`) and have strict bounded timeouts and configurable intervals.
+- **No Custom Cryptography:** Uses Apple **CryptoKit**:
+  - `Curve25519.KeyAgreement` (X25519 ephemeral ECDH session setup)
+  - `HKDF<SHA256>` with domain-separated directional keys & nonce salts
+  - `ChaChaPoly` (ChaCha20-Poly1305 AEAD, RFC 8439) authenticating the full 32-byte wire header as AAD alongside deterministic sequence-indexed 12-byte nonces
+- Replay and duplicate frame resistance via monotonic 64-bit sequence numbers and bounded sliding `ReassemblyBuffer` checks.
 
-## Future Bonding Security Requirements (Phase 3+)
+## 4. Future Privileged Networking Requirements (Not Yet Implemented)
 
-When remote-server tunneling (`NEPacketTunnelProvider`) is introduced in future phases, all multi-path tunnel traffic must use authenticated encryption (e.g., ChaCha20-Poly1305 / AES-256-GCM), strict peer identity verification, replay protection, and DNS leak prevention.
+Introducing system-wide packet interception (`NEPacketTunnelProvider`) in future phases will require:
+- Entitlement: `com.apple.developer.networking.networkextension` (`packet-tunnel-provider`)
+- System Extension signing/notarization + explicit user approval in macOS Privacy & Security
+- Keychain-backed relay key/certificate storage and clean route rollback on extension stop/crash.

@@ -1,27 +1,24 @@
 # Multiflow
 
-**Multiflow** is a native macOS network intelligence and multi-connection management application built in Swift and SwiftUI for Apple Silicon.
+**Multiflow** is a native macOS network intelligence and multipath connectivity application built in Swift and SwiftUI for Apple Silicon.
 
-## Purpose & Scope
+## What Currently Works (Milestones 0–7)
 
-Multiflow is designed for scenarios where a Mac has access to multiple internet uplinks—especially:
-1. **College / Campus Wi-Fi** connected directly to the MacBook.
-2. **iPhone Cellular Internet** connected over USB-C tethering (`iPhone USB`).
+- **Native Network Discovery & Read-Only Routing (`MultiflowCore`):** Dynamically identifies Wi-Fi, iPhone USB tethering, Ethernet, VPN, and internal system interfaces (`Network`, `SystemConfiguration`, `CoreWLAN`, `IOKit`, `getifaddrs`), alongside kernel default and scoped (`RTF_IFSCOPE`) routes (`sysctl NET_RT_DUMP`).
+- **Passive Counters & Interface-Pinned Probes (`MultiflowCore`):** Measures observed OS byte/packet rates (`IFMIB_IFDATA`) and executes interface-bound TCP handshake RTT/jitter/loss probes (`NWParameters.requiredInterface`) with cellular opt-in protection.
+- **ConnectionManager, Health Classification & Analytical Scheduler (`MultiflowCore`):** Tracks transitions (`MultiflowState`), avoids false captive-portal alerts, and computes transparent, read-only path recommendations (`TrafficScheduler`).
+- **Native macOS Dashboard (`Multiflow.app`):** Dark graphite SwiftUI dashboard with 7 sidebar views, Swift Charts live traffic graphs, expandable interface cards, dynamic topology visualizer, live transition logs, and core-wired settings.
+- **Multipath Bonding Design (`Milestone 6`):** Full Architecture Decision Record ([`MULTIPATH_BONDING_ARCHITECTURE.md`](Documentation/MULTIPATH_BONDING_ARCHITECTURE.md)) and wire protocol specification ([`MULTIPATH_PROTOCOL_SPEC.md`](Documentation/MULTIPATH_PROTOCOL_SPEC.md)).
+- **Experimental Multipath Transport PoC (`MultiflowTransport` — `Milestone 7`):** Isolated X25519 + HKDF-SHA256 + ChaCha20-Poly1305 authenticated multipath frame encoder/decoder, sliding sequence `ReassemblyBuffer`, `TransportPathScheduler`, `TransportClient`, `TransportRelay` (with `127.0.0.1` UDP loopback harness), and opt-in UI telemetry lab (disabled by default).
 
-Multiflow clearly separates what is happening at each layer of the network stack:
-- **Network Monitoring (Phase 1):** Native discovery of physical and virtual interfaces, IP/gateway/DNS inspection, read-only kernel routing table visibility, accurate per-interface passive throughput measurement (`if_mib`), and interface-pinned health probing (`NWParameters.requiredInterface`).
-- **Health & Failover Intelligence (Phase 2):** Policy-aware failover recommendations without misleading bandwidth claims.
-- **Per-Connection Load Balancing (Phase 2+):** Local proxy / interface-pinned multi-flow scheduling across independent connections.
-- **True Multi-Path Bonding (Future):** `NEPacketTunnelProvider` packet encapsulation paired with a remote Multiflow coordination server.
+## What Is Still Experimental or Not Yet Implemented
 
-> **Engineering Honesty:** Connecting Wi-Fi and iPhone USB tethering simultaneously on macOS does **not** automatically combine their bandwidth. Multiflow never reports summed idle link capacities or passive OS counter sums as "bonded speed."
+- **Not Yet System-Wide Bonding:** Multiflow does **not** install a VPN/`NEPacketTunnelProvider`, intercept system app packets, modify OS routing tables, or bond live internet traffic yet.
+- **Physical iPhone USB Validation:** Wi-Fi discovery, MIB counters, and Wi-Fi interface-pinned probing are verified on MacBook Air M4; simultaneous Wi-Fi + iPhone USB-C tethering validation remains awaiting an attached iPhone (`multiflow-validate`).
+- **Remote Linux Relay Deployment:** Milestone 7 includes an in-process and local loopback (`127.0.0.1`) relay harness. Production internet aggregation requires deploying a remote Linux relay host + `NEPacketTunnelProvider` System Extension in future milestones.
 
-## Current Milestone Status
+> **Engineering Honesty:** Summed interface counters represent observed OS interface activity, and Milestone 7 benchmark throughput reflects simulated/local-loopback harness results—not real-world internet speed aggregation.
 
-- **Milestone 0:** Repository, engineering documentation, Swift Package (`MultiflowCore`), and native macOS Xcode project (`Multiflow.xcodeproj`).
-- **Milestone 1:** Native `InterfaceDiscovery` (`Network`, `SystemConfiguration`, `CoreWLAN`, `IOKit`, `getifaddrs`) and read-only `RoutingManager` (`sysctl` `NET_RT_DUMP`).
-- **Milestone 2:** `NetworkMonitor` (`MIBCounterSource`, `SystemMIBCounterReader`, passive byte/packet rate deltas, `PathProber`, interface-pinned `NWConnection` RTT/jitter/loss probing, cellular-safe defaults).
+## Build, Test & Validation Commands
 
-## Build & Test
-
-See [DEVELOPMENT.md](DEVELOPMENT.md) for SwiftPM and Xcode build/test commands.
+See [DEVELOPMENT.md](DEVELOPMENT.md).

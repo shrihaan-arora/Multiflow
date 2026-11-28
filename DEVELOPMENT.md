@@ -2,36 +2,38 @@
 
 ## Requirements
 
-- Apple Silicon Mac (tested on `arm64`, macOS 27.0)
-- Xcode 27.2+ / Swift 6.4.2+
+- Apple Silicon Mac (`arm64`, macOS 15+ / tested on macOS 27.0)
+- Xcode 27.2+ / Swift 6.0+ (Swift 6.4.2)
 
-## Repository Layout
+## Build & Run Commands
 
-- `Packages/MultiflowCore/`: Modular Swift 6 package containing all networking models, discovery, routing inspection, monitoring, and unit tests.
-- `App/`: Native macOS SwiftUI application target (`Multiflow`).
-- `Multiflow.xcodeproj`: Xcode project linking local `MultiflowCore`.
-
-## Building & Running Tests
-
-### Run Core Unit Tests (Hardware-Independent)
-
-```bash
-swift test --package-path Packages/MultiflowCore
-```
-
-### Build Native macOS App via Xcode
+### 1. Build Native macOS Application
 
 ```bash
 xcodebuild -project Multiflow.xcodeproj -scheme Multiflow -configuration Debug build
 ```
 
-## Testing Philosophy
+### 2. Run Full Automated Test Suite (`MultiflowCoreTests` + `MultiflowTransportTests`)
 
-Hardware-dependent macOS APIs (`NWPathMonitor`, `NWConnection`, `SystemConfiguration`, `CoreWLAN`, `IOKit`, Darwin `sysctl`, `getifaddrs`) are isolated behind Sendable protocols (`InterfaceDataSource`, `RouteTableReader`, `MIBCounterSource`, `PathProber`). All CI and unit test suites verify behavior using deterministic mock fixtures covering:
-- Wi-Fi-only, USB-tether-only, and simultaneous Wi-Fi + USB topologies
-- Dynamic BSD interface numbering (never assuming `en0`/`en5`)
-- Missing or incomplete IP configurations
-- Primary unscoped vs. scoped (`RTF_IFSCOPE`) kernel routes
-- Counter rollover/reset handling, RTT/jitter math, timeouts, and failures
+```bash
+swift test --package-path Packages/MultiflowCore
+```
 
-Live integration verification against real Apple Silicon interfaces is executed locally during milestone validation without persisting private IP addresses or hardware identifiers in tests or git commits.
+Runs all unit tests, mocked hardware lifecycle scenarios, AEAD tamper/reassembly checks, local `127.0.0.1` UDP loopback relay E2E, and the deterministic simulated benchmark comparison suite.
+
+### 3. Run Physical Network Validation Tool (`multiflow-validate`)
+
+Default safe mode (passive counters + unmetered Wi-Fi probe, cellular probing off):
+```bash
+swift run --package-path Packages/MultiflowCore multiflow-validate
+```
+
+Structured JSON report with explicit cellular probe opt-in and transition watch window (run once iPhone USB-C Personal Hotspot is connected):
+```bash
+swift run --package-path Packages/MultiflowCore multiflow-validate --json --allow-cellular-probe --watch 10
+```
+
+### 4. Local Relay & Simulated Multipath Lab
+
+- **Automated Loopback Relay Test:** Runs `TransportRelay.startLocalLoopbackUDPRelay(port: 0)` on `127.0.0.1` during `MultiflowTransportE2ETests.testLocalLoopbackUDPRelayEndToEnd`.
+- **In-App Opt-In Lab:** Open `Multiflow.app` → **Settings** → toggle **Enable Isolated Multipath Transport Proof of Concept** (or enable inside **Scheduling**), then run a simulated transfer or comparison benchmark.
