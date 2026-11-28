@@ -63,6 +63,77 @@ public final class MockRouteTableReader: RouteTableReader, @unchecked Sendable {
     }
 }
 
+/// Thread-safe mock `MIBCounterSource` returning scripted sequential counter snapshots.
+public final class MockMIBCounterSource: MIBCounterSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var samplesQueue: [[InterfaceCounterSample]]
+    private var fallbackSamples: [InterfaceCounterSample]
+
+    public init(sequence: [[InterfaceCounterSample]] = []) {
+        self.samplesQueue = sequence
+        self.fallbackSamples = sequence.last ?? []
+    }
+
+    public func push(_ samples: [InterfaceCounterSample]) {
+        lock.withLock {
+            samplesQueue.append(samples)
+            fallbackSamples = samples
+        }
+    }
+
+    public func readCounters() async throws -> [InterfaceCounterSample] {
+        lock.withLock {
+            if !samplesQueue.isEmpty {
+                return samplesQueue.removeFirst()
+            }
+            return fallbackSamples
+        }
+    }
+}
+
+/// Thread-safe mock `PathProber` allowing scripted per-interface RTT, failures, and timeouts.
+public final class MockPathProber: PathProber, @unchecked Sendable {
+    private let lock = NSLock()
+    private var scriptedResults: [String: [ProbeResult]]
+    private(set) var probedInterfaces: [String] = []
+
+    public init(scriptedResults: [String: [ProbeResult]] = [:]) {
+        self.scriptedResults = scriptedResults
+    }
+
+    public func setResults(for bsdName: String, results: [ProbeResult]) {
+        lock.withLock {
+            scriptedResults[bsdName] = results
+        }
+    }
+
+    public func recordedProbedInterfaces() -> [String] {
+        lock.withLock { probedInterfaces }
+    }
+
+    public func probe(
+        interface: NetworkInterfaceInfo,
+        target: ProbeTarget,
+        timeoutSeconds: TimeInterval
+    ) async -> ProbeResult {
+        lock.withLock {
+            probedInterfaces.append(interface.bsdName)
+            if var queue = scriptedResults[interface.bsdName], !queue.isEmpty {
+                let next = queue.removeFirst()
+                scriptedResults[interface.bsdName] = queue
+                return next
+            }
+            return ProbeResult(
+                interfaceName: interface.bsdName,
+                target: target,
+                succeeded: true,
+                rttMilliseconds: 18.0,
+                verifiedInterfaceName: interface.bsdName
+            )
+        }
+    }
+}
+
 /// Reusable synthetic fixtures representing common macOS multi-link configurations.
 public enum NetworkTestFixtures {
     public static func wifiInterface(
