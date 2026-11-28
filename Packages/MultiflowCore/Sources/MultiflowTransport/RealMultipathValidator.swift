@@ -3,11 +3,12 @@ import CryptoKit
 import MultiflowCore
 
 /// Connection specification for an external or remote Linux `multiflow-relay` instance.
-public struct RemoteRelayTargetConfig: Codable, Sendable, Equatable {
+/// Credentials are supplied strictly as in-memory `Data` (loaded from Keychain or `0600` file), never logged or passed on CLI.
+public struct RemoteRelayTargetConfig: Sendable, Equatable {
     public let host: String
     public let port: UInt16
     public let relayIdentityPublicKeyHex: String
-    public let pskHex: String?
+    public let preSharedKey: Data?
     public let payloadBytes: Int
     public let allowCellularOptIn: Bool
     public let includeSimulatedBaseline: Bool
@@ -16,7 +17,7 @@ public struct RemoteRelayTargetConfig: Codable, Sendable, Equatable {
         host: String,
         port: UInt16,
         relayIdentityPublicKeyHex: String,
-        pskHex: String? = nil,
+        preSharedKey: Data? = nil,
         payloadBytes: Int = 48_000,
         allowCellularOptIn: Bool = false,
         includeSimulatedBaseline: Bool = true
@@ -24,7 +25,7 @@ public struct RemoteRelayTargetConfig: Codable, Sendable, Equatable {
         self.host = host
         self.port = port
         self.relayIdentityPublicKeyHex = relayIdentityPublicKeyHex
-        self.pskHex = pskHex
+        self.preSharedKey = preSharedKey
         self.payloadBytes = max(4096, payloadBytes)
         self.allowCellularOptIn = allowCellularOptIn
         self.includeSimulatedBaseline = includeSimulatedBaseline
@@ -154,7 +155,7 @@ public enum RealMultipathValidator {
         // 2. Physical Scenarios against Remote Linux Relay
         let effectiveCellular = target?.allowCellularOptIn ?? allowCellularOptIn
         let relayKeyData = target.flatMap { decodeHex($0.relayIdentityPublicKeyHex) }
-        let pskData = target?.pskHex.flatMap { decodeHex($0) }
+        let pskData = target?.preSharedKey
 
         // Scenario A: Wi-Fi alone -> Remote Relay
         if let target, let relayKeyData, let wifi = wifiIf {
@@ -266,7 +267,7 @@ public enum RealMultipathValidator {
         let formatter = ISO8601DateFormatter()
         let action: String
         if usbIf == nil || target == nil {
-            action = "Attach iPhone via USB-C with Personal Hotspot enabled, start `multiflow-relay` on reachable Linux host, and run: `swift run --package-path Packages/MultiflowCore multiflow-validate --multipath-lab --relay-host <HOST> --relay-port 5895 --relay-key-hex <PUBHEX> --psk-hex <PSKHEX> --allow-cellular-probe`"
+            action = "Attach iPhone via USB-C with Personal Hotspot enabled, store PSK in Keychain (`--store-psk-keychain <profile> --psk-file <0600-file>`), and run: `swift run --package-path Packages/MultiflowCore multiflow-validate --multipath-lab --relay-host <HOST> --relay-port 5895 --relay-key-hex <PUBHEX> --psk-keychain-account <profile> --allow-cellular-probe`"
         } else {
             action = "Hardware and relay target configured."
         }
@@ -291,6 +292,18 @@ public enum RealMultipathValidator {
         payload: Data,
         allowMetered: Bool
     ) async -> MultipathValidationScenarioEntry {
+        // Strict physical uniqueness check: dual-uplink runs MUST use >= 2 distinct physical OS BSD interfaces.
+        if interfaces.count >= 2 && Set(interfaces.map(\.2)).count < 2 {
+            return MultipathValidationScenarioEntry(
+                scenarioName: name,
+                status: .failed,
+                origin: .remoteRelayInterfacePinned,
+                pathsUsed: interfaces.map(\.2),
+                payloadBytes: payload.count,
+                notes: "Invalid test: multiple sockets on the same BSD interface do not prove distinct physical uplinks."
+            )
+        }
+
         let config = TransportConfiguration(
             mode: .remoteRelayUDP,
             schedulingMode: .latencyWeightedAggregate,

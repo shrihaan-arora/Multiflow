@@ -2,9 +2,10 @@ import Foundation
 import MultiflowCore
 import MultiflowTransport
 
-/// Read-only hardware validation runner (Milestone 5) and opt-in multipath relay validator (Milestone 10).
+/// Read-only hardware validation runner (Milestone 5) and opt-in multipath relay validator (Milestones 10–12).
 /// Supports human-readable output, `--json`, `--allow-cellular-probe`, `--passive-only`, `--watch <seconds>`,
-/// and `--multipath-lab [--relay-host H --relay-port P --relay-key-hex K --psk-hex PSK]`.
+/// and `--multipath-lab [--relay-host H --relay-port P --relay-key-hex K --psk-keychain-account A|--psk-file F]`.
+/// Never accepts raw PSKs directly on the command line.
 @main
 struct MultiflowValidateCLI {
     struct ValidationCheckReport: Codable, Sendable {
@@ -66,7 +67,7 @@ struct MultiflowValidateCLI {
         let jsonMode = args.contains("--json")
         let watchSeconds = parseWatchSeconds(args: args)
 
-        if args.contains("--multipath-lab") {
+        if args.contains("--multipath-lab") || args.contains("--store-psk-keychain") {
             await runMultipathLabCLI(args: args, allowCellularProbe: allowCellularProbe, jsonMode: jsonMode)
             return
         }
@@ -144,12 +145,49 @@ struct MultiflowValidateCLI {
         allowCellularProbe: Bool,
         jsonMode: Bool
     ) async {
+        // Security check: explicitly forbid raw PSK hex strings in CLI arguments / shell history / ps output
+        if args.contains(where: { $0 == "--psk-hex" || $0.hasPrefix("--psk-hex=") }) {
+            print("SECURITY ERROR: --psk-hex has been removed. Supply secrets via macOS Keychain (--psk-keychain-account) or an owner-only 0600 file (--psk-file).")
+            exit(2)
+        }
+
+        if let storeAccount = parseArg("--store-psk-keychain", args: args) {
+            guard let filePath = parseArg("--psk-file", args: args) else {
+                print("Usage: multiflow-validate --store-psk-keychain <account> --psk-file <0600-file>")
+                exit(2)
+            }
+            do {
+                let psk = try RelayCredentialStore.loadHexSecretFromProtectedFile(atPath: filePath)
+                try RelayCredentialStore.savePSK(psk, account: storeAccount)
+                print("Stored relay PSK securely in macOS Keychain under account '\(storeAccount)'.")
+                return
+            } catch {
+                print("Failed to store PSK in Keychain: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+
         let relayHost = parseArg("--relay-host", args: args)
         let relayPort = parseArg("--relay-port", args: args).flatMap(UInt16.init) ?? 5895
         let relayKeyHex = parseArg("--relay-key-hex", args: args)
-        let pskHex = parseArg("--psk-hex", args: args)
+        let keychainAccount = parseArg("--psk-keychain-account", args: args)
+        let pskFile = parseArg("--psk-file", args: args)
         let payloadBytes = parseArg("--payload-bytes", args: args).flatMap(Int.init) ?? 48_000
         let includeSim = !args.contains("--no-simulated-baseline")
+
+        var loadedPSK: Data?
+        do {
+            if let keychainAccount {
+                loadedPSK = try RelayCredentialStore.loadPSK(account: keychainAccount)
+            } else if let pskFile {
+                loadedPSK = try RelayCredentialStore.loadHexSecretFromProtectedFile(atPath: pskFile)
+            } else if let envHex = ProcessInfo.processInfo.environment["MULTIFLOW_RELAY_PSK"] {
+                loadedPSK = RealMultipathValidator.decodeHex(envHex)
+            }
+        } catch {
+            print("Credential loading failed: \(error.localizedDescription)")
+            exit(1)
+        }
 
         let target: RemoteRelayTargetConfig?
         if let relayHost, let relayKeyHex {
@@ -157,7 +195,7 @@ struct MultiflowValidateCLI {
                 host: relayHost,
                 port: relayPort,
                 relayIdentityPublicKeyHex: relayKeyHex,
-                pskHex: pskHex,
+                preSharedKey: loadedPSK,
                 payloadBytes: payloadBytes,
                 allowCellularOptIn: allowCellularProbe,
                 includeSimulatedBaseline: includeSim

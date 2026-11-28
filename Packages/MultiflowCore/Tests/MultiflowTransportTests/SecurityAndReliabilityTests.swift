@@ -222,7 +222,71 @@ final class SecurityAndReliabilityTests: XCTestCase {
         XCTAssertTrue(physicalScenarios.allSatisfy { $0.status == .blocked })
 
         let simulatedScenarios = report.scenarios.filter { $0.origin == .simulated }
-        XCTAssertEqual(simulatedScenarios.count, 4)
+        XCTAssertEqual(simulatedScenarios.count, 7)
         XCTAssertTrue(simulatedScenarios.allSatisfy { $0.status == .pass })
+    }
+
+    func testSchedulerSuppressesUltraSlowSluggishPathWhileFastPathHasHeadroom() {
+        var scheduler = TransportPathScheduler()
+        let config = TransportConfiguration(
+            mode: .simulatedMultipathLab,
+            schedulingMode: .latencyWeightedAggregate,
+            maxInflightFramesPerPath: 32,
+            allowMeteredPaths: true,
+            maxMeteredTrafficShare: 0.50
+        )
+
+        let fastWiFi = TransportPathMetrics(
+            pathId: 1,
+            label: "Fast Wi-Fi",
+            interfaceName: "en0",
+            isMetered: false,
+            health: .active,
+            minRTTMilliseconds: 15,
+            ewmaRTTMilliseconds: 16,
+            congestionWindow: 32,
+            observedThroughputBytesPerSecond: 3_000_000,
+            inflightCount: 2
+        )
+        let sluggishCellular = TransportPathMetrics(
+            pathId: 2,
+            label: "Sluggish 3G USB",
+            interfaceName: "en5",
+            isMetered: true,
+            health: .active,
+            minRTTMilliseconds: 120,
+            ewmaRTTMilliseconds: 190,
+            queuingDelayMilliseconds: 70,
+            congestionWindow: 16,
+            observedThroughputBytesPerSecond: 200_000,
+            inflightCount: 0
+        )
+
+        // While fast Wi-Fi has plenty of headroom (<75% cwnd), sluggish >4.5x RTT link must be suppressed
+        for _ in 0..<20 {
+            XCTAssertEqual(scheduler.selectPaths(from: [fastWiFi, sluggishCellular], configuration: config), [1])
+        }
+
+        // Once fast Wi-Fi nears congestion (>= 75% cwnd), scheduler spills traffic onto the secondary path!
+        let busyWiFi = TransportPathMetrics(
+            pathId: 1,
+            label: "Busy Wi-Fi",
+            interfaceName: "en0",
+            isMetered: false,
+            health: .active,
+            minRTTMilliseconds: 15,
+            ewmaRTTMilliseconds: 25,
+            congestionWindow: 32,
+            observedThroughputBytesPerSecond: 3_000_000,
+            inflightCount: 28
+        )
+        var pickedSecondary = false
+        for _ in 0..<10 {
+            if scheduler.selectPaths(from: [busyWiFi, sluggishCellular], configuration: config) == [2] {
+                pickedSecondary = true
+                break
+            }
+        }
+        XCTAssertTrue(pickedSecondary, "Secondary link should absorb spillover when primary nears cwnd saturation")
     }
 }

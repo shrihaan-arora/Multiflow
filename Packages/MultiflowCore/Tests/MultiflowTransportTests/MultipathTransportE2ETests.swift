@@ -148,20 +148,23 @@ final class MultipathTransportE2ETests: XCTestCase {
     }
 
     func testSimulatedMultipathBenchmarkComparisonSuite() async throws {
-        let results = try await MultipathBenchmarkRunner.runSimulatedComparisonSuite(payloadSizeBytes: 36_000)
-        XCTAssertEqual(results.count, 4)
+        let results = try await MultipathBenchmarkRunner.runSimulatedComparisonSuite(payloadSizeBytes: 36_000, iterations: 3)
+        XCTAssertEqual(results.count, 7)
 
         print("\n=== Simulated Multipath Benchmark Results (NOT real internet speed) ===")
         for item in results {
             XCTAssertTrue(item.verifiedByteForByteMatch, "Payload mismatch in \(item.scenarioName)")
             XCTAssertTrue(item.isSimulated)
-            print(String(format: "• %@: time=%.1fms agg=%.0f KB/s sent=%llu drops=%llu reordered=%llu",
+            print(String(format: "• %@ (x%d): mean=%.1fms p95=%.1fms meanAgg=%.0f KB/s medAgg=%.0f KB/s loss=%.1f%% cpu=%.2fms rss=%lluKB",
                          item.scenarioName,
+                         item.iterations,
                          item.completionTimeMilliseconds,
+                         item.p95TransferDelayMilliseconds,
                          item.aggregateSimulatedThroughputBytesPerSecond / 1024.0,
-                         item.framesSent,
-                         item.framesDropped,
-                         item.outOfOrderFramesReordered))
+                         item.medianSimulatedThroughputBytesPerSecond / 1024.0,
+                         item.lossRatio * 100.0,
+                         item.cpuTimeMilliseconds,
+                         item.peakMemoryKilobytes))
         }
     }
 }
