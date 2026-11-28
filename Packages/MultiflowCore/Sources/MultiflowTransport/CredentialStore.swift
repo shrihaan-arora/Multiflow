@@ -6,6 +6,7 @@ import CryptoKit
 public enum CredentialStoreError: Error, LocalizedError, Equatable {
     case emptyCredential
     case invalidHexFormat
+    case invalidKeyLength(expected: Int, actual: Int)
     case insecureFilePermissions(String)
     case fileReadFailed(String)
     case keychainStatus(OSStatus)
@@ -16,7 +17,9 @@ public enum CredentialStoreError: Error, LocalizedError, Equatable {
         case .emptyCredential:
             return "Credential material cannot be empty"
         case .invalidHexFormat:
-            return "Credential file must contain valid even-length hex bytes"
+            return "Credential input must contain valid even-length hex bytes"
+        case .invalidKeyLength(let expected, let actual):
+            return "Rejected PSK with invalid byte length \(actual); expected \(expected) bytes (truncated/interrupted input)"
         case .insecureFilePermissions(let path):
             return "Refused to read secret file '\(path)' with group/world permissions; run chmod 600"
         case .fileReadFailed(let msg):
@@ -102,7 +105,10 @@ public enum RelayCredentialStore {
 
     /// Loads a hex-encoded secret safely from an owner-only file (`0600` / `0400`).
     /// Refuses files readable by group or world (`posixPermissions & 0o077 != 0`).
-    public static func loadHexSecretFromProtectedFile(atPath path: String) throws -> Data {
+    public static func loadHexSecretFromProtectedFile(
+        atPath path: String,
+        expectedByteCount: Int? = 32
+    ) throws -> Data {
         let url = URL(fileURLWithPath: path)
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         if let perms = attrs[.posixPermissions] as? NSNumber {
@@ -117,20 +123,21 @@ public enum RelayCredentialStore {
         } catch {
             throw CredentialStoreError.fileReadFailed(error.localizedDescription)
         }
-        guard let decoded = RealMultipathValidator.decodeHex(rawString) else {
-            throw CredentialStoreError.invalidHexFormat
-        }
-        return decoded
+        return try parseHexPSK(from: rawString, expectedByteCount: expectedByteCount)
     }
 
     /// Parses trimmed hex-encoded PSK bytes supplied via stdin or protected file without touching disk.
-    public static func parseHexPSK(from rawString: String) throws -> Data {
+    /// Rejects empty, non-hex, malformed, or truncated/interrupted inputs before modifying Keychain.
+    public static func parseHexPSK(from rawString: String, expectedByteCount: Int? = 32) throws -> Data {
         let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw CredentialStoreError.emptyCredential
         }
         guard let decoded = RealMultipathValidator.decodeHex(trimmed), !decoded.isEmpty else {
             throw CredentialStoreError.invalidHexFormat
+        }
+        if let expectedByteCount, decoded.count != expectedByteCount {
+            throw CredentialStoreError.invalidKeyLength(expected: expectedByteCount, actual: decoded.count)
         }
         return decoded
     }

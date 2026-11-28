@@ -59,30 +59,48 @@ sudo systemctl enable --now multiflow-relay
 
 ### Provisioning the Relay PSK Into macOS Keychain
 
-Because `/etc/multiflow` is `0700` owned by `multiflow:multiflow`, non-privileged SSH users cannot `scp` `/etc/multiflow/psk.key` directly. Choose one of the two supported methods below and record `relay_identity_public_key_hex` + `relay_fingerprint` from `keygen`:
+Because `/etc/multiflow` is `0700` owned by `multiflow:multiflow`, non-privileged SSH users cannot `scp` `/etc/multiflow/psk.key` directly, and `sudo` in a non-interactive pipe cannot prompt for a TTY password. Choose one of the two supported methods below and record `relay_identity_public_key_hex` + `relay_fingerprint` from `keygen`:
 
-- **Option A — Direct Stdin Pipe Into macOS Keychain (Recommended; Zero Plaintext Disk Write):**
-  ```bash
-  ssh <SSH_USER>@<RELAY_IP> 'sudo cat /etc/multiflow/psk.key' | \
-    swift run --package-path /path/to/Multiflow/Packages/MultiflowCore multiflow-validate \
-      --store-psk-keychain my-vps --psk-stdin
-  ```
+- **Option A — Non-Interactive SSH Stdin Pipe Into macOS Keychain (Preferred; Zero Plaintext Disk Write):**
+  1. On the Ubuntu host, install a temporary, narrowly scoped `sudoers` rule permitting `<SSH_USER>` to invoke `/bin/cat /etc/multiflow/psk.key` only as user `multiflow`:
+     ```bash
+     printf '%s ALL=(multiflow) NOPASSWD: /bin/cat /etc/multiflow/psk.key\n' '<SSH_USER>' | \
+       sudo tee /etc/sudoers.d/multiflow-psk-read >/dev/null
+     sudo chmod 0440 /etc/sudoers.d/multiflow-psk-read
+     sudo visudo -cf /etc/sudoers.d/multiflow-psk-read
+     ```
+  2. On macOS, pipe SSH output non-interactively with `pipefail` (`--psk-stdin` enforces an exact 32-byte/64-hex key before touching Keychain so failed, malformed, or interrupted streams never overwrite existing credentials):
+     ```bash
+     (set -o pipefail && \
+       ssh -T -o BatchMode=yes <SSH_USER>@<RELAY_IP> 'sudo -n -u multiflow /bin/cat /etc/multiflow/psk.key' | \
+       swift run --package-path /path/to/Multiflow/Packages/MultiflowCore multiflow-validate \
+         --store-psk-keychain my-vps --psk-stdin)
+     ```
+  3. On the Ubuntu host, remove the temporary sudoers drop-in immediately after provisioning succeeds:
+     ```bash
+     sudo rm -f /etc/sudoers.d/multiflow-psk-read
+     ```
 
-- **Option B — Temporary Owner-Restricted Staging File for SSH Transfer:**
-  On the Ubuntu server, stage a short-lived copy accessible only to `<SSH_USER>`:
-  ```bash
-  sudo install -o <SSH_USER> -g <SSH_USER> -m 0600 /etc/multiflow/psk.key /tmp/psk.transfer.key
-  ```
-  On macOS, copy over SSH, import into Keychain, and delete both transfer files:
-  ```bash
-  scp -p <SSH_USER>@<RELAY_IP>:/tmp/psk.transfer.key ~/.config/multiflow/psk.key
-  chmod 600 ~/.config/multiflow/psk.key
-  ssh <SSH_USER>@<RELAY_IP> 'rm -f /tmp/psk.transfer.key'
-  swift run --package-path /path/to/Multiflow/Packages/MultiflowCore multiflow-validate \
-    --store-psk-keychain my-vps --psk-file ~/.config/multiflow/psk.key
-  rm -f ~/.config/multiflow/psk.key
-  ```
-  > **Note:** Ordinary file deletion (`rm -f`) on SSD/APFS or Linux flash volumes does **not** guarantee physical erasure of underlying storage blocks due to wear leveling and copy-on-write snapshots. Prefer **Option A (`--psk-stdin`)** so plaintext PSK never lands on local disk.
+- **Option B — Unique Owner-Only Staging Directory (`mktemp -d`, No Predictable `/tmp` Path):**
+  1. On the Ubuntu server, create a unique owner-only staging directory owned by `<SSH_USER>` with reliable `EXIT` cleanup guidance:
+     ```bash
+     STAGE_DIR="$(mktemp -d /tmp/mf-psk-stage.XXXXXX)"
+     sudo chown <SSH_USER>:<SSH_USER> "$STAGE_DIR" && chmod 0700 "$STAGE_DIR"
+     sudo install -o <SSH_USER> -g <SSH_USER> -m 0600 /etc/multiflow/psk.key "$STAGE_DIR/psk.key"
+     printf 'STAGE_DIR=%s\n' "$STAGE_DIR"
+     ```
+  2. On macOS, copy into a unique local `0700` staging directory with an `EXIT` cleanup trap, import into Keychain, and delete the remote staging directory:
+     ```bash
+     LOCAL_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/mf-psk-local.XXXXXX")"
+     chmod 0700 "$LOCAL_STAGE"
+     trap 'rm -rf -- "$LOCAL_STAGE"' EXIT
+     scp -p "<SSH_USER>@<RELAY_IP>:<STAGE_DIR>/psk.key" "$LOCAL_STAGE/psk.key"
+     chmod 0600 "$LOCAL_STAGE/psk.key"
+     swift run --package-path /path/to/Multiflow/Packages/MultiflowCore multiflow-validate \
+       --store-psk-keychain my-vps --psk-file "$LOCAL_STAGE/psk.key"
+     ssh -T <SSH_USER>@<RELAY_IP> "rm -rf -- '<STAGE_DIR>'"
+     ```
+  > **Note:** Ordinary file deletion (`rm -f` / `rm -rf`) on SSD/APFS or Linux flash volumes does **not** guarantee physical erasure of underlying storage blocks due to wear leveling and copy-on-write snapshots. Prefer **Option A (`--psk-stdin`)** so plaintext PSK never lands on local disk.
 
 ## 4. Operations: Upgrade, Rollback & Key Rotation
 

@@ -31,10 +31,11 @@ swift run --package-path Packages/MultiflowCore multiflow-validate
 
 Milestone 10–12 multipath comparison runner against a deployed Linux relay (never passes PSK on CLI — streams PSK via stdin into macOS Keychain, or loads from an owner-only `0600` file):
 ```bash
-# Preferred (zero plaintext file on Mac disk): pipe PSK via SSH stdin directly into macOS Keychain:
-ssh <SSH_USER>@<LINUX_RELAY_IP> 'sudo cat /etc/multiflow/psk.key' | \
+# Preferred (zero plaintext file on Mac disk, requires temporary scoped sudoers rule for <SSH_USER> — see Relay/multiflow-relay/README.md):
+(set -o pipefail && \
+  ssh -T -o BatchMode=yes <SSH_USER>@<LINUX_RELAY_IP> 'sudo -n -u multiflow /bin/cat /etc/multiflow/psk.key' | \
   swift run --package-path Packages/MultiflowCore multiflow-validate \
-    --store-psk-keychain my-relay --psk-stdin
+    --store-psk-keychain my-relay --psk-stdin)
 
 # Run physical validation with explicit cellular opt-in:
 swift run --package-path Packages/MultiflowCore multiflow-validate --multipath-lab \

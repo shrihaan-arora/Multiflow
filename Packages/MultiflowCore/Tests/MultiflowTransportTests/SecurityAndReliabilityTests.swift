@@ -226,12 +226,33 @@ final class SecurityAndReliabilityTests: XCTestCase {
         XCTAssertTrue(simulatedScenarios.allSatisfy { $0.status == .pass })
     }
 
-    func testParseHexPSKAcceptsTrimmedHexAndRejectsMalformedInput() throws {
-        let parsed = try RelayCredentialStore.parseHexPSK(from: "  01020304abcdef  \n")
-        XCTAssertEqual(parsed, Data([0x01, 0x02, 0x03, 0x04, 0xab, 0xcd, 0xef]))
+    func testParseHexPSKAcceptsTrimmedHexAndRejectsMalformedOrInterruptedInputWithoutOverwritingKeychain() throws {
+        let validHex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        let expectedOriginal = try RelayCredentialStore.parseHexPSK(from: "  \(validHex)  \n")
+        XCTAssertEqual(expectedOriginal.count, 32)
+
+        // Malformed, empty, non-hex, odd-length, and interrupted (truncated <32B) inputs must all fail
         XCTAssertThrowsError(try RelayCredentialStore.parseHexPSK(from: "   \n"))
+        XCTAssertThrowsError(try RelayCredentialStore.parseHexPSK(from: "sudo: a password is required\n"))
         XCTAssertThrowsError(try RelayCredentialStore.parseHexPSK(from: "123"))
         XCTAssertThrowsError(try RelayCredentialStore.parseHexPSK(from: "zzzz"))
+        XCTAssertThrowsError(try RelayCredentialStore.parseHexPSK(from: "00112233")) // interrupted stream (4B != 32B)
+        XCTAssertThrowsError(try RelayCredentialStore.parseHexPSK(from: String(repeating: "aa", count: 31))) // 31B != 32B
+
+        // Existing Keychain credential must remain untouched after failed import attempts
+        let account = "multiflow-preserve-test-\(UUID().uuidString)"
+        try RelayCredentialStore.savePSK(expectedOriginal, account: account)
+        defer { try? RelayCredentialStore.deletePSK(account: account) }
+
+        for bad in ["", "sudo: error", "00112233"] {
+            XCTAssertThrowsError(try {
+                let candidate = try RelayCredentialStore.parseHexPSK(from: bad)
+                try RelayCredentialStore.savePSK(candidate, account: account)
+            }())
+        }
+
+        let afterFailures = try RelayCredentialStore.loadPSK(account: account)
+        XCTAssertEqual(afterFailures, expectedOriginal)
     }
 
     func testSchedulerSuppressesUltraSlowSluggishPathWhileFastPathHasHeadroom() {

@@ -270,7 +270,7 @@ public enum RealMultipathValidator {
         let formatter = ISO8601DateFormatter()
         let action: String
         if usbIf == nil || target == nil {
-            action = "Attach iPhone via USB-C with Personal Hotspot enabled, pipe PSK directly into Keychain via SSH (`ssh <SSH_USER>@<HOST> 'sudo cat /etc/multiflow/psk.key' | swift run --package-path Packages/MultiflowCore multiflow-validate --store-psk-keychain <profile> --psk-stdin`), and run: `swift run --package-path Packages/MultiflowCore multiflow-validate --multipath-lab --relay-host <HOST> --relay-port 5895 --relay-key-hex <PUBHEX> --psk-keychain-account <profile> --allow-cellular-probe`"
+            action = "Attach iPhone via USB-C with Personal Hotspot enabled, stream PSK non-interactively via SSH into Keychain (`(set -o pipefail && ssh -T -o BatchMode=yes <SSH_USER>@<HOST> 'sudo -n -u multiflow /bin/cat /etc/multiflow/psk.key' | swift run --package-path Packages/MultiflowCore multiflow-validate --store-psk-keychain <profile> --psk-stdin)`), and run: `swift run --package-path Packages/MultiflowCore multiflow-validate --multipath-lab --relay-host <HOST> --relay-port 5895 --relay-key-hex <PUBHEX> --psk-keychain-account <profile> --allow-cellular-probe`"
         } else {
             action = "Hardware and relay target configured."
         }
