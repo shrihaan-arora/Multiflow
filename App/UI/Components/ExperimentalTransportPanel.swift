@@ -2,9 +2,10 @@ import SwiftUI
 import MultiflowCore
 import MultiflowTransport
 
-/// Isolated experimental telemetry panel for Milestones 7–10 multipath proof of concept.
-/// Displays relay connection status, session authentication, active paths, per-path & aggregate
-/// lab throughput, packet loss, reordering/reassembly telemetry, recovery state, and transport errors.
+/// Isolated experimental telemetry panel for Milestones 7–13 multipath lab.
+/// Displays relay endpoint/health, authenticated session state, active physical network interfaces,
+/// per-path RTT/throughput/queuing delay/loss, lab aggregate goodput (never labeled OS internet speed),
+/// recovery events, session errors, repeatable benchmark metrics, and physical readiness.
 /// Strictly opt-in (`disabled` by default) and explicitly separated from Phase 1 OS network telemetry.
 public struct ExperimentalTransportPanel: View {
     @Bindable public var appState: MultiflowAppState
@@ -15,6 +16,14 @@ public struct ExperimentalTransportPanel: View {
 
     private var metrics: TransportMetricsSnapshot {
         appState.experimentalTransportMetrics
+    }
+
+    private var activePhysicalSummary: String {
+        let active = appState.state.interfaces.filter {
+            $0.info.isUp && !$0.info.kind.isExternalUplinkCandidate == false && ($0.info.primaryIPv4Address != nil || !$0.info.addresses.filter { !$0.isLinkLocal }.isEmpty)
+        }
+        if active.isEmpty { return "None Detected" }
+        return active.map { "\($0.info.displayName) (\($0.info.bsdName))" }.joined(separator: ", ")
     }
 
     public var body: some View {
@@ -44,28 +53,29 @@ public struct ExperimentalTransportPanel: View {
                 }
 
                 if appState.isExperimentalTransportEnabled {
-                    // Row 1: Connection, Authentication, Recovery & Aggregate Rate
+                    // Row 1: Relay Target/Health, Auth State, Physical Uplinks, Lab Goodput
                     HStack(spacing: MultiflowTheme.Spacing.sm) {
-                        statTile("Session State", metrics.sessionState.label, MultiflowTheme.Colors.cyanAccent)
-                        statTile("Relay Status", metrics.relayStatus, MultiflowTheme.Colors.violetAccent)
+                        statTile("Remote Relay", appState.configuredRemoteRelayLabel, MultiflowTheme.Colors.violetAccent)
+                        statTile("Relay Health", metrics.relayStatus, metrics.sessionState == .active ? MultiflowTheme.Colors.healthyGreen : MultiflowTheme.Colors.cyanAccent)
                         statTile(
                             "Session Auth",
                             authDisplayText,
                             metrics.authenticationStatus == .failedAuthentication ? MultiflowTheme.Colors.criticalRed : MultiflowTheme.Colors.healthyGreen
                         )
-                        statTile("Recovery State", metrics.recoveryState, MultiflowTheme.Colors.warningAmber)
+                        statTile("Physical Uplinks", activePhysicalSummary, .primary)
                         statTile(
-                            "Lab Aggregate Rate",
+                            "Lab Aggregate Goodput",
                             MultiflowFormatter.formatRate(bytesPerSecond: metrics.aggregateThroughputBytesPerSecond),
                             MultiflowTheme.Colors.healthyGreen
                         )
                     }
 
-                    // Row 2: Loss, Reordering, Reassembly Delay & Replay Defense
+                    // Row 2: Loss, Reordering, Reassembly Delay, Replay Defense & Recovery
                     HStack(spacing: MultiflowTheme.Spacing.sm) {
+                        statTile("Session State", metrics.sessionState.label, MultiflowTheme.Colors.cyanAccent)
+                        statTile("Recovery State", metrics.recoveryState, MultiflowTheme.Colors.warningAmber)
                         statTile("Frames (Sent / Rx)", "\(metrics.totalFramesSent) / \(metrics.totalFramesReceived)", .primary)
-                        statTile("Dropped / Replay Rej", "\(metrics.totalFramesDropped) / \(metrics.replayFramesRejected)", metrics.totalFramesDropped > 0 ? MultiflowTheme.Colors.warningAmber : .secondary)
-                        statTile("Reordered / Dups", "\(metrics.outOfOrderFramesReordered) / \(metrics.duplicateFramesDropped)", MultiflowTheme.Colors.cyanAccent)
+                        statTile("Loss / Replay Rej", "\(metrics.totalFramesDropped) / \(metrics.replayFramesRejected)", metrics.totalFramesDropped > 0 ? MultiflowTheme.Colors.warningAmber : .secondary)
                         statTile("Reassembly Buf / Delay", String(format: "%d / %.1f ms", metrics.reassemblyBufferOccupancy, metrics.reassemblyDelayMilliseconds), MultiflowTheme.Colors.violetAccent)
                     }
 
@@ -81,9 +91,9 @@ public struct ExperimentalTransportPanel: View {
                                         path.health.rawValue.capitalized,
                                         color: path.health == .active ? MultiflowTheme.Colors.healthyGreen : MultiflowTheme.Colors.warningAmber
                                     )
-                                    Text(String(format: "RTT %.1fms (Q %.1fms)", path.ewmaRTTMilliseconds, path.queuingDelayMilliseconds))
+                                    Text(String(format: "RTT %.1fms | Queue %.1fms", path.ewmaRTTMilliseconds, path.queuingDelayMilliseconds))
                                         .font(.caption2.monospacedDigit())
-                                    Text("cwnd \(path.congestionWindow) | Loss \(path.framesDropped)")
+                                    Text(String(format: "cwnd %d | Loss %.1f%%", path.congestionWindow, path.frameLossRatio * 100.0))
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                     Spacer()
@@ -97,21 +107,41 @@ public struct ExperimentalTransportPanel: View {
                         }
                     }
 
-                    // Transport & Security Errors
-                    if !metrics.recentErrors.isEmpty {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Transport Errors & Rejections (\(metrics.recentErrors.count))")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(MultiflowTheme.Colors.warningAmber)
-                            ForEach(metrics.recentErrors.suffix(3), id: \.self) { err in
-                                Text("• \(err)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                    // Recovery Events & Session Errors
+                    if !appState.experimentalRecoveryEvents.isEmpty || !metrics.recentErrors.isEmpty {
+                        HStack(alignment: .top, spacing: MultiflowTheme.Spacing.sm) {
+                            if !appState.experimentalRecoveryEvents.isEmpty {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Recovery & Event Log")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(MultiflowTheme.Colors.cyanAccent)
+                                    ForEach(appState.experimentalRecoveryEvents.suffix(3), id: \.self) { ev in
+                                        Text("• \(ev)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                            }
+
+                            if !metrics.recentErrors.isEmpty {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Session Errors & Rejections (\(metrics.recentErrors.count))")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(MultiflowTheme.Colors.criticalRed)
+                                    ForEach(metrics.recentErrors.suffix(3), id: \.self) { err in
+                                        Text("• \(err)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(MultiflowTheme.Colors.criticalRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                             }
                         }
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(MultiflowTheme.Colors.criticalRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                     }
 
                     // Actions
@@ -127,7 +157,7 @@ public struct ExperimentalTransportPanel: View {
                         Button {
                             Task { await appState.runSimulatedBenchmarkSuite() }
                         } label: {
-                            Label("Simulated Benchmark", systemImage: "speedometer")
+                            Label("Run 7-Scenario Benchmark", systemImage: "speedometer")
                         }
                         .buttonStyle(.bordered)
                         .disabled(appState.isRunningExperimentalTransfer)
@@ -149,22 +179,22 @@ public struct ExperimentalTransportPanel: View {
 
                     if !appState.experimentalBenchmarkResults.isEmpty {
                         Divider().opacity(0.3)
-                        Text("Simulated Benchmark Comparison (NOT real internet speed)")
+                        Text("Repeatable Simulated Benchmark Suite (Prototype Lab Goodput — NOT system-wide internet speed)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         ForEach(appState.experimentalBenchmarkResults) { item in
-                            HStack {
+                            HStack(spacing: 8) {
                                 Text(item.scenarioName)
                                     .font(.caption)
-                                    .frame(width: 260, alignment: .leading)
-                                Text(String(format: "%.1f ms", item.completionTimeMilliseconds))
-                                    .font(.caption.monospacedDigit())
-                                    .frame(width: 70, alignment: .trailing)
-                                Text(MultiflowFormatter.formatRate(bytesPerSecond: item.aggregateSimulatedThroughputBytesPerSecond))
+                                    .frame(width: 245, alignment: .leading)
+                                Text(String(format: "mean %.1fms | p95 %.1fms", item.completionTimeMilliseconds, item.p95TransferDelayMilliseconds))
+                                    .font(.caption2.monospacedDigit())
+                                    .frame(width: 155, alignment: .trailing)
+                                Text("med " + MultiflowFormatter.formatRate(bytesPerSecond: item.medianSimulatedThroughputBytesPerSecond))
                                     .font(.caption.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(MultiflowTheme.Colors.cyanAccent)
-                                    .frame(width: 95, alignment: .trailing)
-                                Text("Reordered: \(item.outOfOrderFramesReordered)")
+                                    .frame(width: 110, alignment: .trailing)
+                                Text(String(format: "loss %.1f%% | cpu %.1fms", item.lossRatio * 100.0, item.cpuTimeMilliseconds))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                 Spacer()
@@ -192,7 +222,7 @@ public struct ExperimentalTransportPanel: View {
                         }
                     }
                 } else {
-                    Text("Disabled by default. Enable to inspect Milestone 7–10 authenticated multipath framing (Ed25519 + X25519 + ChaCha20-Poly1305), unequal-path congestion scheduling, replay defense, and physical relay readiness without modifying OS routing.")
+                    Text("Disabled by default. Enable to inspect authenticated multipath framing, sluggish-path suppression scheduler metrics, Keychain-ready relay readiness, and simulated prototype goodput benchmarks without modifying OS routing.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

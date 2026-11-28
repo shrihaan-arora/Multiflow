@@ -90,12 +90,14 @@ public final class MultiflowAppState {
     public private(set) var isProbing: Bool = false
     public private(set) var statusBannerMessage: String?
 
-    // Experimental Milestones 7-10 Multipath Transport Lab (strictly opt-in, disabled by default)
+    // Experimental Milestones 7-13 Multipath Transport Lab (strictly opt-in, disabled by default)
     public var isExperimentalTransportEnabled: Bool = false
+    public var configuredRemoteRelayLabel: String = "In-Process Simulated Relay (No Remote Host Configured)"
     public private(set) var isRunningExperimentalTransfer: Bool = false
     public private(set) var experimentalTransportMetrics: TransportMetricsSnapshot = TransportMetricsSnapshot()
     public private(set) var experimentalBenchmarkResults: [SimulatedBenchmarkScenarioResult] = []
     public private(set) var experimentalMultipathReport: RealMultipathValidationReport?
+    public private(set) var experimentalRecoveryEvents: [String] = []
     public private(set) var lastExperimentByteMatch: Bool?
 
     private let connectionManager: ConnectionManager
@@ -257,6 +259,7 @@ public final class MultiflowAppState {
             experimentalTransportMetrics = TransportMetricsSnapshot()
             experimentalBenchmarkResults = []
             experimentalMultipathReport = nil
+            experimentalRecoveryEvents = []
             lastExperimentByteMatch = nil
         } else {
             let relay = TransportRelay(configuration: .simulatedLabDefault)
@@ -309,6 +312,10 @@ public final class MultiflowAppState {
             let reconstructed = await relay.reconstructedData(for: sid)
             experimentalTransportMetrics = metrics
             lastExperimentByteMatch = (reconstructed == payload)
+            experimentalRecoveryEvents.append("[\(DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium))] Auth=\(metrics.authenticationStatus.label) | Recovery=\(metrics.recoveryState)")
+            if experimentalRecoveryEvents.count > 8 {
+                experimentalRecoveryEvents.removeFirst(experimentalRecoveryEvents.count - 8)
+            }
         } catch {
             statusBannerMessage = "Experimental transfer failed: \(error.localizedDescription)"
         }

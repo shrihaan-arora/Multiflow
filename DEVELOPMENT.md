@@ -29,11 +29,16 @@ Milestone 5 read-only check (passive counters + unmetered Wi-Fi probe):
 swift run --package-path Packages/MultiflowCore multiflow-validate
 ```
 
-Milestone 10 multipath comparison runner against a deployed Linux relay (explicit cellular opt-in required for iPhone USB):
+Milestone 10–12 multipath comparison runner against a deployed Linux relay (never passes PSK on CLI — loads PSK from macOS Keychain or an owner-only `0600` file):
 ```bash
+# Store PSK once in macOS Keychain from an owner-only 0600 secret file:
+swift run --package-path Packages/MultiflowCore multiflow-validate \
+  --store-psk-keychain my-relay --psk-file ~/.config/multiflow/psk.key
+
+# Run physical validation with explicit cellular opt-in:
 swift run --package-path Packages/MultiflowCore multiflow-validate --multipath-lab \
   --relay-host <LINUX_RELAY_IP> --relay-port 5895 \
-  --relay-key-hex <ED25519_PUB_HEX> --psk-hex <PSK_HEX> \
+  --relay-key-hex <ED25519_PUB_HEX> --psk-keychain-account my-relay \
   --allow-cellular-probe --json
 ```
 

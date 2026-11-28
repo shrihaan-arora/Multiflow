@@ -36,6 +36,7 @@ Full architecture rationale, alternatives considered (MPTCP vs. native QUIC vs. 
 
 - [`Documentation/MULTIPATH_BONDING_ARCHITECTURE.md`](Documentation/MULTIPATH_BONDING_ARCHITECTURE.md)
 - [`Documentation/MULTIPATH_PROTOCOL_SPEC.md`](Documentation/MULTIPATH_PROTOCOL_SPEC.md)
+- [`Documentation/NETWORK_EXTENSION_FEASIBILITY.md`](Documentation/NETWORK_EXTENSION_FEASIBILITY.md)
 
 ---
 

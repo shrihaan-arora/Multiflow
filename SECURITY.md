@@ -26,9 +26,8 @@
 - **DoS & Resource Bounds:**
   - Enforces 1380-byte datagram MTU limit, bounded `ReassemblyBuffer` frame and byte caps (`maxBufferedBytes`), `maxActiveSessions`, per-IP handshake rate limiting on the Linux relay, and automatic idle session expiration.
 
-## 4. Future Privileged Networking Requirements (Not Yet Implemented)
-
-Introducing system-wide packet interception (`NEPacketTunnelProvider`) in future phases will require:
-- Entitlement: `com.apple.developer.networking.networkextension` (`packet-tunnel-provider`)
-- System Extension signing/notarization + explicit user approval in macOS Privacy & Security
-- Keychain-backed relay key/certificate storage and clean route rollback on extension stop/crash.
+- **Credential Provisioning Hygiene (Milestone 11):**
+  - **No CLI Secrets:** Both `multiflow-relay` and `multiflow-validate` reject `--psk-hex` CLI flags to prevent exposing credentials in shell history or `ps` listings.
+  - **macOS Keychain:** Client-side relay PSKs are stored in macOS Keychain via `RelayCredentialStore` (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) or loaded strictly from owner-only (`0600`) files.
+  - **Linux Relay Secrets:** `multiflow-relay keygen --out-dir` writes `identity.key` (`0600`), `psk.key` (`0600`), and `relay.json` (`0600`) and prints only public identity keys and SHA-256 fingerprints to stdout.
+- **Future Privileged Networking Requirements (Not Yet Implemented):** See [`Documentation/NETWORK_EXTENSION_FEASIBILITY.md`](Documentation/NETWORK_EXTENSION_FEASIBILITY.md) for the complete `NEPacketTunnelProvider` signing, routing, DNS, MTU, and fail-open design proposal.
