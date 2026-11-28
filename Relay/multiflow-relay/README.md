@@ -9,7 +9,7 @@ Standalone, authenticated UDP multipath relay written in Rust for Linux (`Ubuntu
 - **Owner-Only Secret Provisioning (`0600`):**
   - **No CLI PSKs:** Passing secrets on the command line (`--psk-hex`) is explicitly forbidden so credentials never leak into shell history or `ps` output.
   - `multiflow-relay keygen --out-dir /etc/multiflow` writes `identity.key` (`0600`), `psk.key` (`0600`), and `relay.json` (`0600`) without printing raw private keys or PSKs to stdout.
-  - On macOS, clients store PSKs in **macOS Keychain** (`RelayCredentialStore`) via `multiflow-validate --store-psk-keychain <profile> --psk-file <0600-file>` or the Settings UI.
+  - On macOS, clients store PSKs in **macOS Keychain** (`RelayCredentialStore`) via `multiflow-validate --store-psk-keychain <profile> --psk-stdin` (preferred, zero disk write) or `--psk-file <0600-file>`.
 - **Anti-DoS & Resource Limits:** Timestamp skew (`±300s`), non-reusable client nonces, 2048-bit `ReplayWindow`, per-IP handshake rate limiting, `max_active_sessions`, byte/frame-capped `ReassemblyBuffer`, graceful `SIGINT`/`SIGTERM` teardown, and RSS/CPU metrics.
 
 ## 2. Linux Target Compatibility & Build Automation
@@ -40,9 +40,15 @@ sudo mkdir -p /etc/multiflow
 sudo multiflow-relay keygen --out-dir /etc/multiflow
 sudo chown -R multiflow:multiflow /etc/multiflow
 sudo chmod 0700 /etc/multiflow
+sudo chmod 0600 /etc/multiflow/identity.key /etc/multiflow/psk.key /etc/multiflow/relay.json
 
-# Explicitly set bind_address to "0.0.0.0:5895" and verify require_psk: true
-sudoedit /etc/multiflow/relay.json
+# Verify permissions and default localhost-only config as service user `multiflow`:
+sudo -u multiflow ls -la /etc/multiflow
+sudo -u multiflow /usr/local/bin/multiflow-relay check-config --config /etc/multiflow/relay.json
+
+# Explicitly set bind_address to "0.0.0.0:5895" and verify require_psk: true (preserving multiflow ownership / 0600):
+sudo -u multiflow ${EDITOR:-nano} /etc/multiflow/relay.json
+sudo -u multiflow /usr/local/bin/multiflow-relay check-config --config /etc/multiflow/relay.json
 
 # Firewall: expose ONLY UDP/5895 (+ SSH)
 sudo ufw allow 5895/udp
@@ -51,7 +57,32 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now multiflow-relay
 ```
 
-Copy `psk.key` over encrypted SCP/SSH (`chmod 0600`) to your Mac, store it into Keychain (`multiflow-validate --store-psk-keychain my-vps --psk-file ~/psk.key && rm -P ~/psk.key`), and note `relay_identity_public_key_hex` + `relay_fingerprint`.
+### Provisioning the Relay PSK Into macOS Keychain
+
+Because `/etc/multiflow` is `0700` owned by `multiflow:multiflow`, non-privileged SSH users cannot `scp` `/etc/multiflow/psk.key` directly. Choose one of the two supported methods below and record `relay_identity_public_key_hex` + `relay_fingerprint` from `keygen`:
+
+- **Option A — Direct Stdin Pipe Into macOS Keychain (Recommended; Zero Plaintext Disk Write):**
+  ```bash
+  ssh <SSH_USER>@<RELAY_IP> 'sudo cat /etc/multiflow/psk.key' | \
+    swift run --package-path /path/to/Multiflow/Packages/MultiflowCore multiflow-validate \
+      --store-psk-keychain my-vps --psk-stdin
+  ```
+
+- **Option B — Temporary Owner-Restricted Staging File for SSH Transfer:**
+  On the Ubuntu server, stage a short-lived copy accessible only to `<SSH_USER>`:
+  ```bash
+  sudo install -o <SSH_USER> -g <SSH_USER> -m 0600 /etc/multiflow/psk.key /tmp/psk.transfer.key
+  ```
+  On macOS, copy over SSH, import into Keychain, and delete both transfer files:
+  ```bash
+  scp -p <SSH_USER>@<RELAY_IP>:/tmp/psk.transfer.key ~/.config/multiflow/psk.key
+  chmod 600 ~/.config/multiflow/psk.key
+  ssh <SSH_USER>@<RELAY_IP> 'rm -f /tmp/psk.transfer.key'
+  swift run --package-path /path/to/Multiflow/Packages/MultiflowCore multiflow-validate \
+    --store-psk-keychain my-vps --psk-file ~/.config/multiflow/psk.key
+  rm -f ~/.config/multiflow/psk.key
+  ```
+  > **Note:** Ordinary file deletion (`rm -f`) on SSD/APFS or Linux flash volumes does **not** guarantee physical erasure of underlying storage blocks due to wear leveling and copy-on-write snapshots. Prefer **Option A (`--psk-stdin`)** so plaintext PSK never lands on local disk.
 
 ## 4. Operations: Upgrade, Rollback & Key Rotation
 

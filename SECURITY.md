@@ -26,8 +26,8 @@
 - **DoS & Resource Bounds:**
   - Enforces 1380-byte datagram MTU limit, bounded `ReassemblyBuffer` frame and byte caps (`maxBufferedBytes`), `maxActiveSessions`, per-IP handshake rate limiting on the Linux relay, and automatic idle session expiration.
 
-- **Credential Provisioning Hygiene (Milestone 11):**
+- **Credential Provisioning Hygiene (Milestone 11+):**
   - **No CLI Secrets:** Both `multiflow-relay` and `multiflow-validate` reject `--psk-hex` CLI flags to prevent exposing credentials in shell history or `ps` listings.
-  - **macOS Keychain:** Client-side relay PSKs are stored in macOS Keychain via `RelayCredentialStore` (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) or loaded strictly from owner-only (`0600`) files.
-  - **Linux Relay Secrets:** `multiflow-relay keygen --out-dir` writes `identity.key` (`0600`), `psk.key` (`0600`), and `relay.json` (`0600`) and prints only public identity keys and SHA-256 fingerprints to stdout.
+  - **macOS Keychain & Stdin Provisioning:** Client-side relay PSKs are stored in macOS Keychain via `RelayCredentialStore` (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) using `--psk-stdin` (preferred, avoiding plaintext disk writes) or loaded strictly from owner-only (`0600`) files. Ordinary `rm -f` on SSD/APFS does not guarantee physical block erasure.
+  - **Linux Relay Secrets:** `multiflow-relay keygen --out-dir` writes `identity.key` (`0600`), `psk.key` (`0600`), and `relay.json` (`0600`) owned by `multiflow:multiflow` inside `0700` `/etc/multiflow` and prints only public identity keys and SHA-256 fingerprints to stdout.
 - **Future Privileged Networking Requirements (Not Yet Implemented):** See [`Documentation/NETWORK_EXTENSION_FEASIBILITY.md`](Documentation/NETWORK_EXTENSION_FEASIBILITY.md) for the complete `NEPacketTunnelProvider` signing, routing, DNS, MTU, and fail-open design proposal.

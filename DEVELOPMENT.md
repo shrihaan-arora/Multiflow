@@ -29,11 +29,12 @@ Milestone 5 read-only check (passive counters + unmetered Wi-Fi probe):
 swift run --package-path Packages/MultiflowCore multiflow-validate
 ```
 
-Milestone 10–12 multipath comparison runner against a deployed Linux relay (never passes PSK on CLI — loads PSK from macOS Keychain or an owner-only `0600` file):
+Milestone 10–12 multipath comparison runner against a deployed Linux relay (never passes PSK on CLI — streams PSK via stdin into macOS Keychain, or loads from an owner-only `0600` file):
 ```bash
-# Store PSK once in macOS Keychain from an owner-only 0600 secret file:
-swift run --package-path Packages/MultiflowCore multiflow-validate \
-  --store-psk-keychain my-relay --psk-file ~/.config/multiflow/psk.key
+# Preferred (zero plaintext file on Mac disk): pipe PSK via SSH stdin directly into macOS Keychain:
+ssh <SSH_USER>@<LINUX_RELAY_IP> 'sudo cat /etc/multiflow/psk.key' | \
+  swift run --package-path Packages/MultiflowCore multiflow-validate \
+    --store-psk-keychain my-relay --psk-stdin
 
 # Run physical validation with explicit cellular opt-in:
 swift run --package-path Packages/MultiflowCore multiflow-validate --multipath-lab \
