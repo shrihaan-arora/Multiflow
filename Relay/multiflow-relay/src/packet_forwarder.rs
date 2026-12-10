@@ -5,8 +5,54 @@
 //! transport calls this module until the bidirectional DATA contract is agreed.
 
 use crate::tun::{validate_ip_packet, TunDevice};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+
+/// An authorization gate only; it never activates TUN or live forwarding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ForwardingAuthPolicy {
+    #[default]
+    Disabled,
+    VerifiedCredentialOnly,
+}
+
+impl ForwardingAuthPolicy {
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    pub fn validate_configuration(
+        self,
+        psk: Option<&[u8]>,
+        allowlisted_client_count: usize,
+    ) -> Result<(), String> {
+        if self.is_disabled() {
+            return Ok(());
+        }
+        if let Some(psk) = psk {
+            if psk.len() != 32 {
+                return Err("IP forwarding requires an exact 32-byte PSK".into());
+            }
+        }
+        if psk.is_none() && allowlisted_client_count == 0 {
+            return Err("IP forwarding requires a PSK or allowlisted client key".into());
+        }
+        Ok(())
+    }
+
+    pub fn permits_session(
+        self,
+        handshake_accepted: bool,
+        psk_verified: bool,
+        allowlisted_signature_verified: bool,
+    ) -> bool {
+        matches!(self, Self::VerifiedCredentialOnly)
+            && handshake_accepted
+            && (psk_verified || allowlisted_signature_verified)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ForwardingConfig {
@@ -378,6 +424,20 @@ mod tests {
             MockTun::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn authorization_policy_requires_verified_credentials() {
+        let policy = ForwardingAuthPolicy::VerifiedCredentialOnly;
+        assert!(policy.validate_configuration(None, 0).is_err());
+        assert!(policy.validate_configuration(Some(&[1u8; 16]), 0).is_err());
+        assert!(policy.validate_configuration(Some(&[1u8; 32]), 0).is_ok());
+        assert!(policy.validate_configuration(None, 1).is_ok());
+        assert!(!policy.permits_session(true, false, false));
+        assert!(!policy.permits_session(false, true, false));
+        assert!(policy.permits_session(true, true, false));
+        assert!(policy.permits_session(true, false, true));
+        assert!(!ForwardingAuthPolicy::Disabled.permits_session(true, true, true));
     }
 
     #[test]

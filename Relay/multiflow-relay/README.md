@@ -116,6 +116,8 @@ The unit tests use an in-memory packet I/O mock and require neither a TUN device
 
 The opt-in packet forwarding coordinator remains a mock bridge until the bidirectional macOS wire and address contract is agreed. See [FORWARDING_CONTRACT.md](FORWARDING_CONTRACT.md) for the exact v2 fields, security gates, and remaining integration work.
 
+Sprint 3 adds an optional `"ip_forwarding_authorization": "verified_credential_only"` configuration gate. It requires an exact 32-byte PSK or an allowlisted Ed25519 client key and marks only verified sessions as eligible in the test harness. It does **not** enable live packet forwarding; default benchmark behavior is unchanged.
+
 ## 4. Operations: Upgrade, Rollback & Key Rotation
 
 - **Upgrade:** Keep previous binary at `/usr/local/bin/multiflow-relay.prev`, validate config (`sudo -u multiflow multiflow-relay check-config --config /etc/multiflow/relay.json`), install new release binary, `sudo systemctl restart multiflow-relay`, and verify health (`sudo journalctl -u multiflow-relay -n 20` shows `relay_listening` and `relay_metrics`).

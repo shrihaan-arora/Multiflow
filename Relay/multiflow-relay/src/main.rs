@@ -10,6 +10,7 @@ use crate::protocol::{
     HandshakeInit, HandshakeStatusCode, CONTROL_PAYLOAD_SIZE, HEARTBEAT_PAYLOAD_SIZE,
     MAX_TARGET_DATAGRAM_BYTES,
 };
+use crate::packet_forwarder::ForwardingAuthPolicy;
 use crate::reassembly::ReassemblyBuffer;
 use crate::replay::ReplayWindow;
 use ed25519_dalek::SigningKey;
@@ -52,6 +53,8 @@ struct RelayConfig {
     metrics_interval_seconds: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     tun: Option<tun::TunConfig>,
+    #[serde(skip_serializing_if = "ForwardingAuthPolicy::is_disabled")]
+    ip_forwarding_authorization: ForwardingAuthPolicy,
 }
 
 impl Default for RelayConfig {
@@ -74,6 +77,7 @@ impl Default for RelayConfig {
             reorder_timeout_ms: 120,
             metrics_interval_seconds: 15,
             tun: None,
+            ip_forwarding_authorization: ForwardingAuthPolicy::Disabled,
         }
     }
 }
@@ -91,6 +95,7 @@ struct ActiveSession {
     replayed_frames: u64,
     reconstructed_bytes: u64,
     reconstructed_hasher: Sha256,
+    ip_forwarding_authorized: bool,
 }
 
 struct IpRateBucket {
@@ -119,6 +124,7 @@ impl RelayServer {
                 .map_err(|_| "allowed_client_pubkeys_hex entry must be 32 bytes")?;
             allowed_client_keys.insert(arr);
         }
+        config.ip_forwarding_authorization.validate_configuration(psk.as_deref(), allowed_client_keys.len())?;
         Ok(Self {
             config,
             signing_key,
@@ -143,6 +149,17 @@ impl RelayServer {
     }
 
     fn handle_datagram(&mut self, raw: &[u8], peer: SocketAddr) -> Option<Vec<u8>> {
+        self.handle_datagram_with_sink(raw, peer, &mut |_, _| {})
+    }
+
+    /// The sink sees only complete messages from forwarding-authorized sessions
+    /// after AEAD verification and replay filtering. The live loop uses a no-op.
+    fn handle_datagram_with_sink(
+        &mut self,
+        raw: &[u8],
+        peer: SocketAddr,
+        sink: &mut impl FnMut(u64, Vec<u8>),
+    ) -> Option<Vec<u8>> {
         let header = FrameHeader::parse(raw).ok()?;
         let now = Instant::now();
 
@@ -153,6 +170,13 @@ impl RelayServer {
         let Some(sess) = self.sessions.get_mut(&header.session_id) else {
             return None;
         };
+        // A stale benchmark session may still receive its normal ACK until
+        // maintenance removes it, but must never regain forwarding eligibility.
+        if now.saturating_duration_since(sess.last_activity)
+            > Duration::from_secs(self.config.session_timeout_seconds)
+        {
+            sess.ip_forwarding_authorized = false;
+        }
 
         let (dec_header, plaintext) = match sess.c2r.open_frame(raw) {
             Ok(res) => res,
@@ -180,6 +204,9 @@ impl RelayServer {
                 for msg in emitted {
                     sess.reconstructed_bytes += msg.len() as u64;
                     sess.reconstructed_hasher.update(&msg);
+                    if sess.ip_forwarding_authorized {
+                        sink(dec_header.session_id, msg);
+                    }
                 }
             }
             FrameType::Heartbeat => {
@@ -296,6 +323,13 @@ impl RelayServer {
         };
 
         if let (true, Some((c2r, r2c))) = (accepted, ciphers_opt) {
+            // validate_handshake_init verified the configured PSK and any
+            // allowlisted signature before reaching this accepted branch.
+            let forwarding_authorized = self.config.ip_forwarding_authorization.permits_session(
+                accepted,
+                self.psk.is_some(),
+                self.allowed_client_keys.contains(&init.client_identity_pub),
+            );
             let sess = ActiveSession {
                 c2r,
                 r2c,
@@ -313,6 +347,7 @@ impl RelayServer {
                 replayed_frames: 0,
                 reconstructed_bytes: 0,
                 reconstructed_hasher: Sha256::new(),
+                ip_forwarding_authorized: forwarding_authorized,
             };
             self.sessions.insert(init.session_id, sess);
             self.log_json(
@@ -403,6 +438,17 @@ impl RelayServer {
         HandshakeStatusCode::Ok
     }
 
+    #[allow(dead_code)] // Reserved for the future production transport adapter.
+    fn is_ip_forwarding_authorized(&self, session_id: u64) -> bool {
+        self.sessions
+            .get(&session_id)
+            .is_some_and(|session| {
+                session.ip_forwarding_authorized
+                    && Instant::now().saturating_duration_since(session.last_activity)
+                        <= Duration::from_secs(self.config.session_timeout_seconds)
+            })
+    }
+
     fn check_handshake_rate(&mut self, ip: IpAddr, now: Instant) -> bool {
         let bucket = self.handshake_rate.entry(ip).or_insert_with(|| IpRateBucket {
             window_start: now,
@@ -417,11 +463,27 @@ impl RelayServer {
     }
 
     fn maintenance_tick(&mut self, now: Instant) {
-        for sess in self.sessions.values_mut() {
+        self.maintenance_tick_with_sink(now, &mut |_, _| {});
+    }
+
+    fn maintenance_tick_with_sink(
+        &mut self,
+        now: Instant,
+        sink: &mut impl FnMut(u64, Vec<u8>),
+    ) {
+        for (session_id, sess) in &mut self.sessions {
+            if now.saturating_duration_since(sess.last_activity)
+                > Duration::from_secs(self.config.session_timeout_seconds)
+            {
+                sess.ip_forwarding_authorized = false;
+            }
             let emitted = sess.reassembly.flush_expired(now);
             for msg in emitted {
                 sess.reconstructed_bytes += msg.len() as u64;
                 sess.reconstructed_hasher.update(&msg);
+                if sess.ip_forwarding_authorized {
+                    sink(*session_id, msg);
+                }
             }
         }
         self.cleanup_expired_sessions(now);
@@ -589,11 +651,37 @@ fn main() {
                 std::process::exit(1);
             });
         }
-        if let Some(psk_f) = &cfg.psk_file {
-            read_protected_hex_file(Path::new(psk_f)).unwrap_or_else(|e| {
+        let file_psk = if let Some(psk_f) = &cfg.psk_file {
+            Some(read_protected_hex_file(Path::new(psk_f)).unwrap_or_else(|e| {
                 eprintln!("psk_file error: {e}");
                 std::process::exit(1);
+            }))
+        } else {
+            None
+        };
+        if !cfg.ip_forwarding_authorization.is_disabled() {
+            let configured_psk = file_psk.or_else(|| {
+                cfg.psk_hex.as_ref().map(|hex| decode_hex(hex).unwrap_or_else(|e| {
+                    eprintln!("psk_hex error: {e}");
+                    std::process::exit(1);
+                }))
             });
+            for key in &cfg.allowed_client_pubkeys_hex {
+                let bytes = decode_hex(key).unwrap_or_else(|e| {
+                    eprintln!("allowed_client_pubkeys_hex error: {e}");
+                    std::process::exit(1);
+                });
+                if bytes.len() != 32 {
+                    eprintln!("allowed_client_pubkeys_hex entry must be 32 bytes");
+                    std::process::exit(1);
+                }
+            }
+            cfg.ip_forwarding_authorization
+                .validate_configuration(configured_psk.as_deref(), cfg.allowed_client_pubkeys_hex.len())
+                .unwrap_or_else(|e| {
+                    eprintln!("IP forwarding authorization error: {e}");
+                    std::process::exit(1);
+                });
         }
         println!(
             "{}",
@@ -778,6 +866,9 @@ fn main() {
 }
 
 #[cfg(test)]
+mod forwarding_integration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{FrameHeader, FLAG_ENCRYPTED, MAGIC, VERSION};
@@ -786,6 +877,7 @@ mod tests {
     fn test_tun_is_absent_from_default_config_and_old_json() {
         let default_json = serde_json::to_string(&RelayConfig::default()).unwrap();
         assert!(!default_json.contains("\"tun\""));
+        assert!(!default_json.contains("\"ip_forwarding_authorization\""));
         let old_config: RelayConfig = serde_json::from_str(r#"{"bind_address":"127.0.0.1:5895"}"#).unwrap();
         assert!(old_config.tun.is_none());
     }
