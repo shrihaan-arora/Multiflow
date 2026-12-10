@@ -80,10 +80,13 @@ Inbound:  Relay ─▶ TunnelPacketTransport ─▶ PacketValidator ─▶ Bound
 
 ---
 
-## 8. Verification Commands
+## 8. Verification & Localhost Interop Commands
 
 ```bash
 xcodebuild -project Multiflow.xcodeproj -scheme Multiflow -destination 'platform=macOS' build
 xcodebuild -project Multiflow.xcodeproj -scheme Multiflow -destination 'platform=macOS' test
 swift test --package-path Packages/MultiflowCore
 ```
+
+- **Localhost Swift ↔ Rust C2R UDP Interop:** `LocalhostRelayPacketIntegrationTests` launches `multiflow-relay` (`keygen` + `serve --bind 127.0.0.1:0`), sends encrypted IPv4 & IPv6 packets over `InterfacePinnedUDPPath(lo0)`, and verifies real Rust ACK delivery without activating VPN routes.
+- **Simulated vs. Live:** C2R handshake, ChaCha20-Poly1305 DATA, and Rust ACK are exercised live against `multiflow-relay`; R2C DATA decoding, replay rejection, and ACK generation are verified in Swift against sealed R2C fixtures (`PacketTransportAdapterTests`) until Rust `serve` wires live R2C DATA sending.

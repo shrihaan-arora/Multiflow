@@ -218,6 +218,7 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
     public func configureInboundSecurity(sessionId: UInt64, cipher: FrameCipherContext) {
         r2cSessionId = sessionId
         r2cCipher = cipher
+        highestContiguousStreamSequence = 0
         replayWindow = ReplayWindow(windowSizeBits: 2048)
         reassemblyBuffer = ReassemblyBuffer(
             maxWindowFrames: 256,
@@ -227,6 +228,38 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         )
     }
 
+    public func resetForReconnect() {
+        sessionEstablished = false
+        r2cSessionId = nil
+        r2cCipher = nil
+        highestContiguousStreamSequence = 0
+        replayWindow = ReplayWindow(windowSizeBits: 2048)
+        reassemblyBuffer = ReassemblyBuffer(
+            maxWindowFrames: 256,
+            maxBufferedBytes: 512 * 1024,
+            reorderTimeoutMilliseconds: 120.0,
+            maxFragmentAssemblyCount: 128
+        )
+        inboundQueue.reopen()
+    }
+
+    /// Flushes any out-of-order R2C frames whose reorder gap timer has expired.
+    public func flushExpiredInboundGaps(now: Date = Date()) {
+        guard !isClosed else { return }
+        let outcome = reassemblyBuffer.flushExpiredGaps(now: now)
+        if let maxDelivered = outcome.deliveredSequences.max() {
+            highestContiguousStreamSequence = max(highestContiguousStreamSequence, maxDelivered)
+        }
+        for message in outcome.emittedMessages {
+            do {
+                let validated = try validator.validate(message)
+                deliverInboundPacket(validated.rawData)
+            } catch {
+                metrics.inboundValidationRejected &+= 1
+            }
+        }
+    }
+
     public func sendPacket(_ packet: ValidatedIPPacket) async throws {
         guard !isClosed else {
             throw PacketTransportAdapterError.transportClosed
@@ -234,11 +267,29 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         guard consentPolicy.hasAnyConsentedPath else {
             throw PacketTransportAdapterError.noConsentedPaths
         }
+        if let transportClient {
+            let eligible = await transportClient.hasEligiblePath(
+                allowWiFi: consentPolicy.allowWiFi,
+                allowMeteredUSB: consentPolicy.allowMeteredUSB
+            )
+            guard eligible else {
+                throw PacketTransportAdapterError.noConsentedPaths
+            }
+        }
         guard !packet.rawData.isEmpty, packet.rawData.count <= maxPacketBytes else {
             metrics.outboundRejectedBoundary &+= 1
             throw PacketTransportAdapterError.invalidPacketBoundary(
                 "Expected 1...\(maxPacketBytes) bytes, got \(packet.rawData.count)"
             )
+        }
+
+        if let transportClient {
+            let activeCtx = await transportClient.activeSessionSecurityContext()
+            if activeCtx == nil {
+                sessionEstablished = false
+            } else if activeCtx?.sessionId != r2cSessionId, let ctx = activeCtx {
+                configureInboundSecurity(sessionId: ctx.sessionId, cipher: ctx.relayToClientCipher)
+            }
         }
 
         if !sessionEstablished {

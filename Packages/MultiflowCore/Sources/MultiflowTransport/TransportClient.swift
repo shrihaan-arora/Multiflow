@@ -89,6 +89,12 @@ public actor TransportClient {
         return (session.sessionId, session.clientToRelayCipher, session.relayToClientCipher)
     }
 
+    public func hasEligiblePath(allowWiFi: Bool, allowMeteredUSB: Bool) -> Bool {
+        paths.values.contains { link in
+            link.isMetered ? allowMeteredUSB : allowWiFi
+        }
+    }
+
     /// Sends an authenticated 36-byte ACK for a received R2C DATA frame without awaiting an ACK back
     /// (preventing bidirectional ACK loops per `FORWARDING_CONTRACT.md`).
     public func sendAuthenticatedAck(

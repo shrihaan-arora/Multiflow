@@ -46,6 +46,7 @@
 		A10000010000000000000025 /* MultiflowCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000080000000000000003 /* MultiflowCore */; };
 		A10000010000000000000026 /* MultiflowTransport in Frameworks */ = {isa = PBXBuildFile; productRef = A10000080000000000000004 /* MultiflowTransport */; };
 		A10000010000000000000027 /* MultiflowTransport in Frameworks */ = {isa = PBXBuildFile; productRef = A10000080000000000000005 /* MultiflowTransport */; };
+		A10000010000000000000028 /* LocalhostRelayPacketIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000023 /* LocalhostRelayPacketIntegrationTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -114,6 +115,7 @@
 		A10000020000000000000020 /* PacketTunnelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelTests.swift; sourceTree = "<group>"; };
 		A10000020000000000000021 /* MultiflowPacketTransportAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiflowPacketTransportAdapter.swift; sourceTree = "<group>"; };
 		A10000020000000000000022 /* PacketTransportAdapterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTransportAdapterTests.swift; sourceTree = "<group>"; };
+		A10000020000000000000023 /* LocalhostRelayPacketIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalhostRelayPacketIntegrationTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -271,6 +273,7 @@
 				A1000002000000000000001A /* TunnelStatusManagerTests.swift */,
 				A10000020000000000000020 /* PacketTunnelTests.swift */,
 				A10000020000000000000022 /* PacketTransportAdapterTests.swift */,
+				A10000020000000000000023 /* LocalhostRelayPacketIntegrationTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -424,6 +427,7 @@
 				A10000010000000000000021 /* PacketTunnelTests.swift in Sources */,
 				A10000010000000000000023 /* MultiflowPacketTransportAdapter.swift in Sources */,
 				A10000010000000000000024 /* PacketTransportAdapterTests.swift in Sources */,
+				A10000010000000000000028 /* LocalhostRelayPacketIntegrationTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

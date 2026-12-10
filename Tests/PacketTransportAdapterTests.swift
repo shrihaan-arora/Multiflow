@@ -330,4 +330,123 @@ final class PacketTransportAdapterTests: XCTestCase {
             // expected
         }
     }
+
+    func testPacketLossReorderingGapFlushAndAckFailureResilience() async throws {
+        final class FailingAckSender: InboundAckSending, @unchecked Sendable {
+            struct AckErr: Error {}
+            func sendAck(
+                acknowledgedPacketSequence: UInt64,
+                acknowledgedStreamSequence: UInt64,
+                highestContiguousStreamSequence: UInt64,
+                overPathId pathId: UInt8
+            ) async throws {
+                throw AckErr()
+            }
+        }
+
+        let sender = MockOutboundSender()
+        let sessionId: UInt64 = 0x5566778899AABBCC
+        let cipher = FrameCipherContext(key: SymmetricKey(size: .bits256), nonceSalt: Data([9, 8, 7, 6]))
+        let adapter = MultiflowPacketTransportAdapter(
+            sender: sender,
+            ackSender: FailingAckSender(),
+            r2cSessionId: sessionId,
+            r2cCipher: cipher
+        )
+
+        // Simulate loss of streamSequence=1: streamSequence=2 arrives out-of-order
+        let v4 = AdapterFixtures.ipv4(payloadSize: 12)
+        let d2 = try AdapterFixtures.sealR2CDatagram(
+            payload: v4,
+            sessionId: sessionId,
+            packetSequence: 2,
+            streamSequence: 2,
+            messageId: 77,
+            cipher: cipher
+        )
+        try await adapter.ingestR2CDatagram(d2, receivedPathId: 1)
+
+        // Flush expired reorder gap (> 120ms)
+        await adapter.flushExpiredInboundGaps(now: Date().addingTimeInterval(0.25))
+        let delivered = try await adapter.receivePacket()
+        XCTAssertEqual(delivered, v4)
+
+        let metrics = await adapter.metricsSnapshot()
+        XCTAssertEqual(metrics.inboundAckFailures, 1)
+        XCTAssertEqual(metrics.inboundDelivered, 1)
+    }
+
+    func testSessionReplacementRejectsOldSessionAndUSBConsentDenial() async throws {
+        let relayKey = Curve25519.Signing.PrivateKey()
+        let psk = Data("test-psk-32-bytes-seed-value-003".utf8)
+        let config = TransportConfiguration(
+            mode: .simulatedMultipathLab,
+            relayIdentityPublicKey: relayKey.publicKey.rawRepresentation,
+            requireRelayAuthentication: true,
+            preSharedKey: psk,
+            allowMeteredPaths: true
+        )
+        let relay = TransportRelay(configuration: config, identityPrivateKey: relayKey)
+        let client = TransportClient(configuration: config, origin: .simulated, relay: relay)
+
+        // Register ONLY a metered iPhone USB path (Wi-Fi unavailable)
+        let usbPath = SimulatedTransportPath(
+            pathId: 2,
+            label: "iPhone USB",
+            interfaceName: "en7",
+            isMetered: true,
+            profile: SimulatedPathProfile()
+        )
+        await client.registerPath(usbPath)
+
+        let adapter = MultiflowPacketTransportAdapter(
+            transportClient: client,
+            consentPolicy: TransportPathConsentPolicy(allowWiFi: true, allowMeteredUSB: false)
+        )
+
+        let v4 = try PacketValidator().validate(AdapterFixtures.ipv4(payloadSize: 8))
+        do {
+            try await adapter.sendPacket(v4)
+            XCTFail("Expected noConsentedPaths when only metered USB path exists and allowMeteredUSB=false")
+        } catch let err as PacketTransportAdapterError {
+            XCTAssertEqual(err, .noConsentedPaths)
+        }
+
+        // Grant metered USB consent -> send succeeds
+        await adapter.updateConsentPolicy(TransportPathConsentPolicy(allowWiFi: true, allowMeteredUSB: true))
+        try await adapter.sendPacket(v4)
+
+        // Verify session replacement rejects old session frames
+        let oldCtx = await client.activeSessionSecurityContext()
+        XCTAssertNotNil(oldCtx)
+        await client.closeSession()
+        await usbPath.setConnected(true)
+        await adapter.resetForReconnect()
+        try await adapter.sendPacket(v4)
+        let newCtx = await client.activeSessionSecurityContext()
+        XCTAssertNotNil(newCtx)
+        XCTAssertNotEqual(oldCtx?.sessionId, newCtx?.sessionId)
+
+        if let oldCtx {
+            let staleFrame = try AdapterFixtures.sealR2CDatagram(
+                payload: v4.rawData,
+                sessionId: oldCtx.sessionId,
+                packetSequence: 1,
+                streamSequence: 1,
+                messageId: 1,
+                cipher: oldCtx.relayToClientCipher
+            )
+            do {
+                try await adapter.ingestR2CDatagram(staleFrame)
+                XCTFail("Expected authenticationFailed or sessionMismatch for old session frame")
+            } catch let err as PacketTransportAdapterError {
+                switch err {
+                case .authenticationFailed, .sessionMismatch:
+                    break
+                default:
+                    XCTFail("Unexpected error \(err)")
+                }
+            }
+        }
+    }
 }
