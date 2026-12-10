@@ -31,6 +31,15 @@
 		A10000010000000000000016 /* com.multiflow.app.packet-tunnel.systemextension in Embed System Extensions */ = {isa = PBXBuildFile; fileRef = A10000020000000000000017 /* com.multiflow.app.packet-tunnel.systemextension */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A10000010000000000000017 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000019 /* main.swift */; };
 		A10000010000000000000018 /* TunnelStatusManagerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000001A /* TunnelStatusManagerTests.swift */; };
+		A10000010000000000000019 /* PacketValidator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000001C /* PacketValidator.swift */; };
+		A1000001000000000000001A /* BoundedPacketQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000001D /* BoundedPacketQueue.swift */; };
+		A1000001000000000000001B /* PacketFlowBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000001E /* PacketFlowBridge.swift */; };
+		A1000001000000000000001C /* PacketTunnelLifecycleCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000001F /* PacketTunnelLifecycleCoordinator.swift */; };
+		A1000001000000000000001D /* PacketValidator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000001C /* PacketValidator.swift */; };
+		A1000001000000000000001E /* BoundedPacketQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000001D /* BoundedPacketQueue.swift */; };
+		A1000001000000000000001F /* PacketFlowBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000001E /* PacketFlowBridge.swift */; };
+		A10000010000000000000020 /* PacketTunnelLifecycleCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000001F /* PacketTunnelLifecycleCoordinator.swift */; };
+		A10000010000000000000021 /* PacketTunnelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000020 /* PacketTunnelTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -92,6 +101,11 @@
 		A10000020000000000000019 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		A1000002000000000000001A /* TunnelStatusManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelStatusManagerTests.swift; sourceTree = "<group>"; };
 		A1000002000000000000001B /* MultiflowTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MultiflowTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1000002000000000000001C /* PacketValidator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketValidator.swift; sourceTree = "<group>"; };
+		A1000002000000000000001D /* BoundedPacketQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoundedPacketQueue.swift; sourceTree = "<group>"; };
+		A1000002000000000000001E /* PacketFlowBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketFlowBridge.swift; sourceTree = "<group>"; };
+		A1000002000000000000001F /* PacketTunnelLifecycleCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelLifecycleCoordinator.swift; sourceTree = "<group>"; };
+		A10000020000000000000020 /* PacketTunnelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -228,6 +242,10 @@
 			children = (
 				A10000020000000000000019 /* main.swift */,
 				A10000020000000000000014 /* PacketTunnelProvider.swift */,
+				A1000002000000000000001C /* PacketValidator.swift */,
+				A1000002000000000000001D /* BoundedPacketQueue.swift */,
+				A1000002000000000000001E /* PacketFlowBridge.swift */,
+				A1000002000000000000001F /* PacketTunnelLifecycleCoordinator.swift */,
 				A10000020000000000000015 /* Info.plist */,
 				A10000020000000000000018 /* MultiflowPacketTunnel.entitlements */,
 				A10000020000000000000016 /* NetworkExtension.framework */,
@@ -239,6 +257,7 @@
 			isa = PBXGroup;
 			children = (
 				A1000002000000000000001A /* TunnelStatusManagerTests.swift */,
+				A10000020000000000000020 /* PacketTunnelTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -369,6 +388,10 @@
 			files = (
 				A10000010000000000000017 /* main.swift in Sources */,
 				A10000010000000000000014 /* PacketTunnelProvider.swift in Sources */,
+				A10000010000000000000019 /* PacketValidator.swift in Sources */,
+				A1000001000000000000001A /* BoundedPacketQueue.swift in Sources */,
+				A1000001000000000000001B /* PacketFlowBridge.swift in Sources */,
+				A1000001000000000000001C /* PacketTunnelLifecycleCoordinator.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -377,6 +400,11 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000010000000000000018 /* TunnelStatusManagerTests.swift in Sources */,
+				A1000001000000000000001D /* PacketValidator.swift in Sources */,
+				A1000001000000000000001E /* BoundedPacketQueue.swift in Sources */,
+				A1000001000000000000001F /* PacketFlowBridge.swift in Sources */,
+				A10000010000000000000020 /* PacketTunnelLifecycleCoordinator.swift in Sources */,
+				A10000010000000000000021 /* PacketTunnelTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

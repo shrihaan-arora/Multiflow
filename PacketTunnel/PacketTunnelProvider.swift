@@ -2,21 +2,6 @@ import Foundation
 import NetworkExtension
 import OSLog
 
-/// Errors surfaced by `PacketTunnelProvider` during foundation lifecycle transitions.
-public enum PacketTunnelError: Error, LocalizedError, Sendable {
-    case invalidConfiguration(String)
-    case routingDisabledInFoundation
-
-    public var errorDescription: String? {
-        switch self {
-        case .invalidConfiguration(let detail):
-            return "Invalid packet tunnel configuration: \(detail)"
-        case .routingDisabledInFoundation:
-            return "Traffic routing is disabled in the Phase 2 foundation build."
-        }
-    }
-}
-
 /// IPC response payload returned to the host app via `handleAppMessage`.
 private struct TunnelFoundationStatusPayload: Codable {
     let state: String
@@ -24,45 +9,54 @@ private struct TunnelFoundationStatusPayload: Codable {
     let protocolVersion: Int
 }
 
-/// Minimal `NEPacketTunnelProvider` foundation handling start, stop, sleep/wake, and IPC status.
-/// Traffic interception (`setTunnelNetworkSettings` / `packetFlow`) is intentionally deferred until
+/// `NEPacketTunnelProvider` delegating start, stop, sleep/wake, and IPC status to
+/// `PacketTunnelLifecycleCoordinator`. Live OS route capture remains disabled until
 /// Apple NetworkExtension provisioning and relay TUN integration are enabled.
 public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.multiflow.app.packet-tunnel", category: "Lifecycle")
-    private let stateLock = NSLock()
-    private var isTunnelActive = false
+    private let coordinator = PacketTunnelLifecycleCoordinator()
 
     public override func startTunnel(
         options: [String: NSObject]? = nil,
         completionHandler: @escaping (Error?) -> Void
     ) {
         Self.logger.info("PacketTunnelProvider startTunnel requested (foundation mode, routing disabled)")
+        let serverAddress = (protocolConfiguration as? NETunnelProviderProtocol)?.serverAddress
+        let config = PacketTunnelStartConfiguration(
+            serverAddress: serverAddress,
+            allowMeteredPaths: false,
+            enablePacketBridge: false
+        )
 
-        if let proto = protocolConfiguration as? NETunnelProviderProtocol,
-           let server = proto.serverAddress,
-           server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let err = PacketTunnelError.invalidConfiguration("serverAddress cannot be empty when specified")
-            Self.logger.error("startTunnel rejected: \(err.localizedDescription, privacy: .public)")
-            completionHandler(err)
-            return
+        nonisolated(unsafe) let finish = completionHandler
+        let coordinator = self.coordinator
+        Task {
+            do {
+                try await coordinator.start(configuration: config)
+                finish(nil)
+            } catch {
+                Self.logger.error("startTunnel rejected: \(error.localizedDescription, privacy: .public)")
+                finish(error)
+            }
         }
-
-        setTunnelActive(true)
-        Self.logger.info("PacketTunnelProvider started in foundation standby (no OS routes claimed)")
-        completionHandler(nil)
     }
 
     public override func stopTunnel(
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        Self.logger.info("PacketTunnelProvider stopTunnel reason=\(String(describing: reason), privacy: .public)")
-        setTunnelActive(false)
-        setTunnelNetworkSettings(nil) { error in
-            if let error {
-                Self.logger.error("Failed to clear tunnel settings on stop: \(error.localizedDescription, privacy: .public)")
+        let reasonLabel = String(describing: reason)
+        Self.logger.info("PacketTunnelProvider stopTunnel reason=\(reasonLabel, privacy: .public)")
+        nonisolated(unsafe) let finish = completionHandler
+        let coordinator = self.coordinator
+        Task {
+            await coordinator.stop(reasonLabel: reasonLabel)
+            self.setTunnelNetworkSettings(nil) { error in
+                if let error {
+                    Self.logger.error("Failed to clear tunnel settings on stop: \(error.localizedDescription, privacy: .public)")
+                }
+                finish()
             }
-            completionHandler()
         }
     }
 
@@ -72,13 +66,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     ) {
         let message = String(data: messageData, encoding: .utf8) ?? ""
         Self.logger.debug("handleAppMessage received: \(message, privacy: .public)")
-        let payload = TunnelFoundationStatusPayload(
-            state: currentTunnelActive() ? "active_standby" : "stopped",
-            routingEnabled: false,
-            protocolVersion: 2
-        )
-        let encoded = try? JSONEncoder().encode(payload)
-        completionHandler?(encoded)
+        nonisolated(unsafe) let reply = completionHandler
+        let coordinator = self.coordinator
+        Task {
+            let state = await coordinator.state
+            let routing = await coordinator.isRoutingActive()
+            let payload = TunnelFoundationStatusPayload(
+                state: state.wireStateLabel,
+                routingEnabled: routing,
+                protocolVersion: 2
+            )
+            let encoded = try? JSONEncoder().encode(payload)
+            reply?(encoded)
+        }
     }
 
     public override func sleep(completionHandler: @escaping () -> Void) {
@@ -88,17 +88,5 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
     public override func wake() {
         Self.logger.info("PacketTunnelProvider waking from sleep")
-    }
-
-    private func setTunnelActive(_ active: Bool) {
-        stateLock.lock()
-        isTunnelActive = active
-        stateLock.unlock()
-    }
-
-    private func currentTunnelActive() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return isTunnelActive
     }
 }
