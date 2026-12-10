@@ -85,7 +85,7 @@ impl<I: Read + Write> TunDevice<I> {
     }
 }
 
-fn validate_ip_packet(packet: &[u8], mtu: usize) -> Result<(), &'static str> {
+pub(crate) fn validate_ip_packet(packet: &[u8], mtu: usize) -> Result<(), &'static str> {
     if packet.is_empty() || packet.len() > mtu {
         return Err("IP packet is empty or exceeds configured TUN MTU");
     }

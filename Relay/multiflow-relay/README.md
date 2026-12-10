@@ -114,6 +114,8 @@ The relay continues to run as an authenticated UDP benchmark endpoint by default
 
 The unit tests use an in-memory packet I/O mock and require neither a TUN device nor elevated privileges.
 
+The opt-in packet forwarding coordinator remains a mock bridge until the bidirectional macOS wire and address contract is agreed. See [FORWARDING_CONTRACT.md](FORWARDING_CONTRACT.md) for the exact v2 fields, security gates, and remaining integration work.
+
 ## 4. Operations: Upgrade, Rollback & Key Rotation
 
 - **Upgrade:** Keep previous binary at `/usr/local/bin/multiflow-relay.prev`, validate config (`sudo -u multiflow multiflow-relay check-config --config /etc/multiflow/relay.json`), install new release binary, `sudo systemctl restart multiflow-relay`, and verify health (`sudo journalctl -u multiflow-relay -n 20` shows `relay_listening` and `relay_metrics`).
