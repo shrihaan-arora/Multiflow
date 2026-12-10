@@ -38,11 +38,17 @@ Inbound:  Relay ─▶ TunnelPacketTransport ─▶ PacketValidator ─▶ Bound
 
 ---
 
-## 4. Integration Contract Needed from Codex's Rust Relay (`Relay/`)
+## 4. Integration Contract & Missing Shared-Transport Interfaces (`FORWARDING_CONTRACT.md`)
 
-- **Raw IP Packet Framing:** `MultiflowTransport` + `multiflow-relay` must agree on carrying raw IPv4/IPv6 packets inside authenticated v2 ChaCha20-Poly1305 `DATA` frames (currently `TransportClient` exchanges message payloads only).
-- **Linux `tun0` + NAT Egress:** The relay must inject validated client IP packets into `tun0` with `NAT44`/`NAT64` masquerading and return reply packets to the active `TransportSession` with `ReplayWindow` protection.
-- **Keepalive & Fail-Open:** Consistent keepalive timeout signalling so `PacketTunnelLifecycleCoordinator` can tear down routes cleanly if the relay becomes unreachable.
+- **Implemented Adapter (`MultiflowPacketTransportAdapter.swift`):**
+  - Enforces **1 non-empty validated IPv4/IPv6 packet (`<= 1280 B`) per C2R DATA message** without modifying wire format.
+  - Implements R2C AEAD decoding (`FrameDecoder.decode`), 2048-packet `ReplayWindow` checking (after AEAD verification), ordered `ReassemblyBuffer` reassembly, and `PacketValidator` checks before `receivePacket()` delivery.
+  - Enforces Wi-Fi and opt-in iPhone USB path consent (`TransportPathConsentPolicy`).
+- **Missing Shared `MultiflowTransport` / Relay Capabilities (requires coordinated `Packages/MultiflowCore` + `Relay/` work):**
+  1. **Live R2C UDP Receive Loop:** `TransportClient` currently handles synchronous ACKs per `transmit()` and has no inbound R2C `DATA` datagram stream or `receiveDataMessage()` API, nor does it expose the active `TransportSession` R2C `FrameCipherContext` / `sessionId` externally.
+  2. **ACK-on-ACK Suppression:** Per `FORWARDING_CONTRACT.md` §4, the relay currently ACKs ACK frames; both peers must avoid ACKing ACKs before enabling bidirectional DATA + ACK.
+  3. **Inner Address Assignment:** No authenticated inner IPv4 `/32` or IPv6 `/128` provisioning/ownership negotiation exists yet on either `TransportClient` or `multiflow-relay`.
+  4. **Linux `tun0` + NAT Egress:** The relay must wire its mock `PacketForwarder` / `tun0` + `NAT44`/`NAT64` egress to the live UDP loop.
 
 ---
 
