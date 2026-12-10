@@ -2,6 +2,10 @@
 
 Standalone, authenticated UDP multipath relay written in Rust for Linux (`Ubuntu Server 24.04 LTS` `x86_64` and `arm64`) and macOS cross-language interoperability testing.
 
+## Loopback packet lab
+
+For unprivileged, authenticated IPv4/IPv6 DATA and R2C ACK round trips, see [LOCALHOST_LAB.md](LOCALHOST_LAB.md). This explicit config mode binds only to loopback and uses an in-memory echo device. It never opens TUN or enables routes, NAT, or public forwarding. The default benchmark serve path is unchanged.
+
 ## 1. Security & Provisioning Architecture
 
 - **Relay Identity Authentication:** Ed25519 identity signature (`Multiflow-Relay-Auth-v2`) bound to handshake transcript; clients pin the relay public key (`relay_identity_public_key_hex`) and verify its SHA-256 fingerprint (`relay_fingerprint`).
