@@ -408,6 +408,104 @@ final class LocalhostRelayPacketIntegrationTests: XCTestCase {
         await adapter2.close()
     }
 
+    func testLocalhostMockTunLatencyThroughputPathLossAndCancellationMeasurement() async throws {
+        let harness = try await StartedRustLab.launch(mockTunWorker: true)
+        defer { harness.stop() }
+
+        let config = TransportConfiguration(
+            mode: .remoteRelayUDP,
+            schedulingMode: .latencyWeightedAggregate,
+            maxPayloadPerFrame: 1280,
+            relayIdentityPublicKey: harness.pinnedPub,
+            requireRelayAuthentication: true,
+            preSharedKey: harness.pskData,
+            allowMeteredPaths: false
+        )
+        let client = TransportClient(configuration: config, origin: .remoteRelayInterfacePinned, relay: nil)
+        let udpPath = InterfacePinnedUDPPath(
+            pathId: 1,
+            label: "Loopback Lab Benchmark",
+            interfaceName: "lo0",
+            isMetered: false,
+            relayHost: "127.0.0.1",
+            relayPort: harness.port
+        )
+        try await udpPath.connect(timeoutSeconds: 3.0)
+        await client.registerPath(udpPath)
+
+        let adapter = MultiflowPacketTransportAdapter(
+            transportClient: client,
+            consentPolicy: TransportPathConsentPolicy(allowWiFi: true, allowMeteredUSB: false)
+        )
+        let sessionId = try await client.establishSession()
+        await adapter.attachLiveSession()
+        try await adapter.assignInnerAddresses(try InnerAddressAssignment.localhostLab(sessionId: sessionId))
+
+        let validator = PacketValidator(maxPacketBytes: 1280)
+        let srcV4: [UInt8] = [10, 77, 0, 2]
+        let dstV4: [UInt8] = [198, 51, 100, 30]
+        let payloadBytes = Data(repeating: 0xAB, count: 1004) // 20B IPv4 + 1004B = 1024B packet
+        let packet = try validator.validate(Self.sampleIPv4Packet(src: srcV4, dst: dstV4, payload: payloadBytes))
+
+        let count = 50
+        var rttMillis: [Double] = []
+        rttMillis.reserveCapacity(count)
+
+        let totalStart = ContinuousClock.now
+        for _ in 0..<count {
+            let t0 = ContinuousClock.now
+            try await adapter.sendPacket(packet)
+            let rx = try await Self.receiveWithTimeout(adapter: adapter, timeoutSeconds: 3.0)
+            let elapsed = ContinuousClock.now - t0
+            let ms = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
+            rttMillis.append(ms)
+            XCTAssertEqual(rx.count, 1024)
+        }
+        let totalElapsed = ContinuousClock.now - totalStart
+        let totalSec = max(0.0001, Double(totalElapsed.components.seconds) + Double(totalElapsed.components.attoseconds) / 1e18)
+
+        rttMillis.sort()
+        let p50 = rttMillis[count / 2]
+        let p95 = rttMillis[min(count - 1, Int(Double(count) * 0.95))]
+        let p99 = rttMillis[min(count - 1, Int(Double(count) * 0.99))]
+        let kbps = (Double(count * 1024 * 2) / 1024.0) / totalSec
+
+        print(String(
+            format: "[Sprint11 Localhost Lab Only - NOT bonded internet] packets=%d loss=0%% p50=%.2fms p95=%.2fms p99=%.2fms loopbackThroughput=%.1f KiB/s",
+            count, p50, p95, p99, kbps
+        ))
+
+        let metrics = await adapter.metricsSnapshot()
+        XCTAssertEqual(metrics.outboundSent, UInt64(count))
+        XCTAssertEqual(metrics.inboundDelivered, UInt64(count))
+        XCTAssertEqual(metrics.inboundAcksSent, UInt64(count))
+        XCTAssertEqual(metrics.inboundAckFailures, 0)
+
+        // Loss of all consented paths must fail closed (never silently fall back to un-tunneled traffic)
+        await adapter.updateConsentPolicy(TransportPathConsentPolicy(allowWiFi: false, allowMeteredUSB: false))
+        do {
+            try await adapter.sendPacket(packet)
+            XCTFail("Expected noConsentedPaths when all consented paths are lost")
+        } catch let err as PacketTransportAdapterError {
+            XCTAssertEqual(err, .noConsentedPaths)
+        }
+
+        // Measure cancellation latency of pending receivePacket()
+        let cancelStart = ContinuousClock.now
+        let pendingTask = Task { try await adapter.receivePacket() }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        pendingTask.cancel()
+        do {
+            _ = try await pendingTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+        let cancelElapsed = ContinuousClock.now - cancelStart
+        let cancelMs = Double(cancelElapsed.components.seconds) * 1000.0 + Double(cancelElapsed.components.attoseconds) / 1e15
+        XCTAssertLessThan(cancelMs, 500.0)
+
+        await adapter.close()
+    }
+
     // MARK: - Helpers
 
     private struct StartedRustLab {

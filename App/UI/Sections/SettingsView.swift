@@ -205,7 +205,7 @@ public struct SettingsView: View {
                             Button("Disconnect Tunnel") {
                                 appState.tunnelStatusManager.safeDisconnect()
                             }
-                            .disabled(!appState.tunnelStatusManager.isTunnelActive)
+                            .disabled(!appState.tunnelStatusManager.canDisconnectTunnel)
 
                             Spacer()
                         }

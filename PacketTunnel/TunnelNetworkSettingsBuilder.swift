@@ -36,15 +36,19 @@ public enum TunnelDisconnectBehavior: String, Sendable, Equatable {
 
 /// Errors raised when constructing `NEPacketTunnelNetworkSettings`.
 public enum TunnelNetworkSettingsError: Error, LocalizedError, Equatable, Sendable {
+    case invalidTunnelRemoteAddress(String)
     case invalidRelayEndpointIP(String)
     case relayEndpointConflictsWithInnerAddress(String)
     case invalidMTU(Int)
     case invalidDNSServer(String)
+    case missingDNSServersForFullTunnel
     case emptySplitTunnelRoutes
     case invalidSplitTunnelRoute(String)
 
     public var errorDescription: String? {
         switch self {
+        case .invalidTunnelRemoteAddress(let addr):
+            return "Invalid tunnel remote address: \(addr)"
         case .invalidRelayEndpointIP(let ip):
             return "Invalid relay endpoint IP address: \(ip)"
         case .relayEndpointConflictsWithInnerAddress(let ip):
@@ -53,6 +57,8 @@ public enum TunnelNetworkSettingsError: Error, LocalizedError, Equatable, Sendab
             return "Tunnel MTU must be between 576 and \(PacketValidator.defaultMaxPacketBytes), got \(mtu)"
         case .invalidDNSServer(let server):
             return "Invalid DNS server IP address: \(server)"
+        case .missingDNSServersForFullTunnel:
+            return "Full-tunnel policy requires at least one DNS server to prevent DNS leaks"
         case .emptySplitTunnelRoutes:
             return "Split-tunnel policy requires at least one validated IPv4 or IPv6 route"
         case .invalidSplitTunnelRoute(let detail):
@@ -104,6 +110,10 @@ public struct TunnelNetworkSettingsBuilder: Sendable {
             throw TunnelNetworkSettingsError.invalidMTU(config.mtu)
         }
 
+        guard Self.isValidIPv4(config.tunnelRemoteAddress) || Self.isValidIPv6(config.tunnelRemoteAddress) else {
+            throw TunnelNetworkSettingsError.invalidTunnelRemoteAddress(config.tunnelRemoteAddress)
+        }
+
         let relayIsIPv4 = Self.isValidIPv4(config.relayEndpointIP)
         let relayIsIPv6 = Self.isValidIPv6(config.relayEndpointIP)
         guard relayIsIPv4 || relayIsIPv6 else {
@@ -113,6 +123,10 @@ public struct TunnelNetworkSettingsBuilder: Sendable {
         if config.relayEndpointIP == config.addressAssignment.ipv4Address ||
             config.relayEndpointIP == config.addressAssignment.ipv6Address {
             throw TunnelNetworkSettingsError.relayEndpointConflictsWithInnerAddress(config.relayEndpointIP)
+        }
+
+        if case .fullTunnel = config.routingPolicy, config.dnsServers.isEmpty {
+            throw TunnelNetworkSettingsError.missingDNSServersForFullTunnel
         }
 
         for dns in config.dnsServers {

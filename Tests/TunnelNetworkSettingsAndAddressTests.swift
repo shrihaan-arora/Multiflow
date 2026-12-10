@@ -229,6 +229,109 @@ final class TunnelNetworkSettingsAndAddressTests: XCTestCase {
         XCTAssertFalse(manager.isTunnelActive)
     }
 
+    func testRevokeSessionDrainsQueuedInboundPackets() async throws {
+        let sender = MockSender()
+        let cipher = FrameCipherContext(key: SymmetricKey(size: .bits256), nonceSalt: Data([1, 2, 3, 4]))
+        let adapter = MultiflowPacketTransportAdapter(
+            sender: sender,
+            r2cSessionId: 505,
+            r2cCipher: cipher,
+            requireInnerAddressOwnership: true
+        )
+        try await adapter.assignInnerAddresses(try InnerAddressAssignment.localhostLab(sessionId: 505))
+        let payload = Self.sampleIPv4Packet(src: [10, 77, 0, 1], dst: [10, 77, 0, 2], payload: Data("queued".utf8))
+        let wire = try FrameEncoder.encode(
+            frameType: .data,
+            flags: .encrypted,
+            sessionId: 505,
+            pathId: 1,
+            packetSequence: 1,
+            streamSequence: 1,
+            messageId: 1,
+            payload: payload,
+            cipher: cipher
+        )
+        try await adapter.ingestR2CDatagram(wire, receivedPathId: 1)
+
+        // Revoke before receivePacket() is called: queued stale packet must be drained.
+        await adapter.revokeSession(505)
+
+        do {
+            try await withThrowingTaskGroup(of: Data.self) { group in
+                group.addTask { try await adapter.receivePacket() }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                    throw CancellationError()
+                }
+                _ = try await group.next()
+                group.cancelAll()
+            }
+            XCTFail("Expected stale queued packet to be drained on revocation")
+        } catch is CancellationError {
+            // Expected
+        }
+        await adapter.close()
+    }
+
+    func testFullTunnelRequiresDNSServersAndValidRemoteAddress() throws {
+        let assignment = try InnerAddressAssignment.localhostLab(sessionId: 88)
+        let builder = TunnelNetworkSettingsBuilder()
+
+        let badRemote = TunnelNetworkSettingsConfiguration(
+            tunnelRemoteAddress: "not-an-ip",
+            relayEndpointIP: "198.51.100.10",
+            addressAssignment: assignment
+        )
+        XCTAssertThrowsError(try builder.build(from: badRemote)) { error in
+            XCTAssertEqual(error as? TunnelNetworkSettingsError, .invalidTunnelRemoteAddress("not-an-ip"))
+        }
+
+        let noDNS = TunnelNetworkSettingsConfiguration(
+            tunnelRemoteAddress: "198.51.100.10",
+            relayEndpointIP: "198.51.100.10",
+            addressAssignment: assignment,
+            routingPolicy: .fullTunnel(allowLinkLocalDiscovery: false),
+            dnsServers: []
+        )
+        XCTAssertThrowsError(try builder.build(from: noDNS)) { error in
+            XCTAssertEqual(error as? TunnelNetworkSettingsError, .missingDNSServersForFullTunnel)
+        }
+    }
+
+    @MainActor
+    func testTunnelStatusManagerConnectingAndReassertingAreNotReportedAsEstablished() async {
+        final class MockConfigHandle: TunnelConfigurationHandling {
+            let providerBundleIdentifier: String? = TunnelStatusManager.extensionBundleIdentifier
+            let localizedDescription: String? = "Multiflow"
+            var connectionStatus: NEVPNStatus = .connecting
+            var observerHandler: (@MainActor (NEVPNStatus) -> Void)?
+            var stopCalled = false
+
+            func observeStatusChanges(handler: @escaping @MainActor (NEVPNStatus) -> Void) -> NSObjectProtocol? {
+                observerHandler = handler
+                return nil
+            }
+            func stopTunnel() { stopCalled = true }
+        }
+
+        let handle = MockConfigHandle()
+        let manager = TunnelStatusManager { [handle] }
+        await manager.refreshStatus()
+        XCTAssertEqual(manager.status, .connecting)
+        XCTAssertFalse(manager.isTunnelActive, ".connecting must not be reported as established")
+        XCTAssertTrue(manager.canDisconnectTunnel)
+
+        handle.observerHandler?(.reasserting)
+        XCTAssertEqual(manager.status, .reasserting)
+        XCTAssertFalse(manager.isTunnelActive, ".reasserting must not be reported as established")
+        XCTAssertTrue(manager.canDisconnectTunnel)
+
+        handle.observerHandler?(.connected)
+        XCTAssertEqual(manager.status, .connected)
+        XCTAssertTrue(manager.isTunnelActive)
+        XCTAssertTrue(manager.canDisconnectTunnel)
+    }
+
     // MARK: - Helpers
 
     private func assertThrowsAsync(_ operation: () async throws -> Void) async {

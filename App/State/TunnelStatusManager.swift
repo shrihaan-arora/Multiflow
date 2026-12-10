@@ -93,7 +93,14 @@ public final class TunnelStatusManager {
     public private(set) var retryCount: Int = 0
     public private(set) var lastCheckedAt: Date?
 
+    /// True only when macOS reports the tunnel is fully established (`.connected`).
+    /// Never reports `.connecting` or `.reasserting` as established.
     public var isTunnelActive: Bool {
+        status == .connected
+    }
+
+    /// True when the user can request a safe tunnel disconnect.
+    public var canDisconnectTunnel: Bool {
         switch status {
         case .connected, .connecting, .reasserting:
             return true

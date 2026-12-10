@@ -236,6 +236,9 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         if let existing = addressStore.activeAssignment(), existing.sessionId != sessionId {
             addressStore.clear()
         }
+        if let previousSessionId = r2cSessionId, previousSessionId != sessionId {
+            while inboundQueue.dequeue() != nil {}
+        }
         r2cSessionId = sessionId
         r2cCipher = cipher
         highestContiguousStreamSequence = 0
@@ -265,7 +268,7 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         addressStore.clear()
     }
 
-    /// Revokes a session, clearing its security context, replay state, and inner address ownership.
+    /// Revokes a session, clearing its security context, replay state, queued inbound packets, and inner address ownership.
     public func revokeSession(_ sessionId: UInt64) {
         addressStore.revoke(sessionId: sessionId)
         if r2cSessionId == sessionId {
@@ -280,6 +283,7 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
                 reorderTimeoutMilliseconds: 120.0,
                 maxFragmentAssemblyCount: 128
             )
+            while inboundQueue.dequeue() != nil {}
         }
     }
 
@@ -297,6 +301,7 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
             reorderTimeoutMilliseconds: 120.0,
             maxFragmentAssemblyCount: 128
         )
+        while inboundQueue.dequeue() != nil {}
         inboundQueue.reopen()
     }
 
