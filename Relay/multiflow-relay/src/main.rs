@@ -1,5 +1,6 @@
 mod packet_forwarder;
 mod protocol;
+mod r2c_transport;
 mod reassembly;
 mod replay;
 mod tun;
@@ -12,15 +13,16 @@ use crate::protocol::{
 };
 use crate::packet_forwarder::ForwardingAuthPolicy;
 use crate::reassembly::ReassemblyBuffer;
+use crate::r2c_transport::{AddressGrant, OutboundFrame, R2cError, R2cTransport, PATH_MAX_AGE};
 use crate::replay::ReplayWindow;
 use ed25519_dalek::SigningKey;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,15 +89,21 @@ struct ActiveSession {
     r2c: CipherContext,
     replay_window: ReplayWindow,
     reassembly: ReassemblyBuffer,
-    outgoing_ack_seq: u64,
+    outgoing_packet_seq: u64,
+    r2c_transport: R2cTransport,
     last_activity: Instant,
-    observed_paths: HashMap<u8, SocketAddr>,
+    observed_paths: HashMap<u8, ObservedPath>,
     received_frames: u64,
     invalid_frames: u64,
     replayed_frames: u64,
     reconstructed_bytes: u64,
     reconstructed_hasher: Sha256,
     ip_forwarding_authorized: bool,
+}
+
+struct ObservedPath {
+    peer: SocketAddr,
+    last_seen: Instant,
 }
 
 struct IpRateBucket {
@@ -176,6 +184,7 @@ impl RelayServer {
             > Duration::from_secs(self.config.session_timeout_seconds)
         {
             sess.ip_forwarding_authorized = false;
+            sess.r2c_transport.clear();
         }
 
         let (dec_header, plaintext) = match sess.c2r.open_frame(raw) {
@@ -193,7 +202,7 @@ impl RelayServer {
 
         sess.last_activity = now;
         sess.received_frames += 1;
-        sess.observed_paths.insert(dec_header.path_id, peer);
+        sess.observed_paths.insert(dec_header.path_id, ObservedPath { peer, last_seen: now });
 
         let mut echoed_ts_nanos = 0u64;
         let mut close_after_ack = false;
@@ -222,11 +231,17 @@ impl RelayServer {
                     }
                 }
             }
-            FrameType::Ack | FrameType::HandshakeInit | FrameType::HandshakeAck => {}
+            FrameType::Ack => {
+                if sess.ip_forwarding_authorized {
+                    sess.r2c_transport.accept_ack(&dec_header, &plaintext);
+                    return None; // Never ACK an ACK in the opt-in forwarding transport.
+                }
+            }
+            FrameType::HandshakeInit | FrameType::HandshakeAck => {}
         }
 
-        sess.outgoing_ack_seq += 1;
-        let ack_pkt_seq = sess.outgoing_ack_seq;
+        let ack_pkt_seq = sess.outgoing_packet_seq.checked_add(1)?;
+        sess.outgoing_packet_seq = ack_pkt_seq;
         let expected_stream = sess.reassembly.next_expected_sequence;
         let highest_contiguous = expected_stream.saturating_sub(1);
         let ack_payload = encode_ack_payload(
@@ -339,9 +354,10 @@ impl RelayServer {
                     self.config.max_buffered_bytes_per_session,
                     self.config.reorder_timeout_ms,
                 ),
-                outgoing_ack_seq: 0,
+                outgoing_packet_seq: 0,
+                r2c_transport: R2cTransport::default(),
                 last_activity: now,
-                observed_paths: HashMap::from([(header.path_id, peer)]),
+                observed_paths: HashMap::from([(header.path_id, ObservedPath { peer, last_seen: now })]),
                 received_frames: 0,
                 invalid_frames: 0,
                 replayed_frames: 0,
@@ -438,6 +454,57 @@ impl RelayServer {
         HandshakeStatusCode::Ok
     }
 
+    /// Explicit provisioner-only hook. No live code calls it or assigns addresses.
+    #[allow(dead_code)]
+    fn grant_forwarding_addresses(
+        &mut self, session_id: u64, ipv4: Option<Ipv4Addr>, ipv6: Option<Ipv6Addr>,
+        allowed_paths: BTreeSet<u8>,
+    ) -> Result<(), R2cError> {
+        if !self.is_ip_forwarding_authorized(session_id) { return Err(R2cError::Unauthorized); }
+        let grant = AddressGrant::new(ipv4, ipv6, allowed_paths)?;
+        if self.sessions.iter().any(|(other_id, other)| {
+            *other_id != session_id && other.r2c_transport.grant.as_ref().is_some_and(|existing| {
+                grant.ipv4.is_some() && grant.ipv4 == existing.ipv4
+                    || grant.ipv6.is_some() && grant.ipv6 == existing.ipv6
+            })
+        }) { return Err(R2cError::AddressInUse); }
+        let session = self.sessions.get_mut(&session_id).ok_or(R2cError::Unauthorized)?;
+        if session.r2c_transport.pending_count() != 0 { return Err(R2cError::InvalidGrant); }
+        session.r2c_transport.grant = Some(grant);
+        Ok(())
+    }
+
+    /// Encrypt one owned raw IP packet. No live socket or TUN loop calls this.
+    #[allow(dead_code)]
+    fn prepare_r2c_packet(&mut self, session_id: u64, packet: &[u8], now: Instant) -> Result<OutboundFrame, R2cError> {
+        let timeout = Duration::from_secs(self.config.session_timeout_seconds);
+        let session = self.sessions.get_mut(&session_id).ok_or(R2cError::Unauthorized)?;
+        if !session.ip_forwarding_authorized || now.saturating_duration_since(session.last_activity) > timeout {
+            session.r2c_transport.clear();
+            return Err(R2cError::Unauthorized);
+        }
+        if session.r2c_transport.grant.is_none() { return Err(R2cError::NoAddressGrant); }
+        let (path_id, peer) = eligible_return_path(session, now).ok_or(R2cError::NoEligiblePath)?;
+        session.r2c_transport.encode_packet(&session.r2c, session_id, packet, path_id, peer, &mut session.outgoing_packet_seq, now)
+    }
+
+    /// Deterministic retry driver for a future, cancellable production sender.
+    #[allow(dead_code)]
+    fn retry_r2c_due(&mut self, session_id: u64, now: Instant) -> Result<Vec<OutboundFrame>, R2cError> {
+        let timeout = Duration::from_secs(self.config.session_timeout_seconds);
+        let session = self.sessions.get_mut(&session_id).ok_or(R2cError::Unauthorized)?;
+        if !session.ip_forwarding_authorized || now.saturating_duration_since(session.last_activity) > timeout {
+            session.r2c_transport.clear();
+            return Err(R2cError::Unauthorized);
+        }
+        if session.r2c_transport.grant.is_none() { return Err(R2cError::NoAddressGrant); }
+        let Some((path_id, peer)) = eligible_return_path(session, now) else {
+            session.r2c_transport.drop_pending();
+            return Err(R2cError::NoEligiblePath);
+        };
+        session.r2c_transport.retry_due(&session.r2c, session_id, path_id, peer, &mut session.outgoing_packet_seq, now)
+    }
+
     #[allow(dead_code)] // Reserved for the future production transport adapter.
     fn is_ip_forwarding_authorized(&self, session_id: u64) -> bool {
         self.sessions
@@ -476,6 +543,7 @@ impl RelayServer {
                 > Duration::from_secs(self.config.session_timeout_seconds)
             {
                 sess.ip_forwarding_authorized = false;
+                sess.r2c_transport.clear();
             }
             let emitted = sess.reassembly.flush_expired(now);
             for msg in emitted {
@@ -507,6 +575,15 @@ impl RelayServer {
             self.log_json("session_expired", serde_json::json!({ "session_id": sid }));
         }
     }
+}
+
+fn eligible_return_path(session: &ActiveSession, now: Instant) -> Option<(u8, SocketAddr)> {
+    let grant = session.r2c_transport.grant.as_ref()?;
+    grant.allowed_paths.iter().find_map(|path_id| {
+        let observed = session.observed_paths.get(path_id)?;
+        (now.saturating_duration_since(observed.last_seen) <= PATH_MAX_AGE)
+            .then_some((*path_id, observed.peer))
+    })
 }
 
 fn unix_now_ms() -> i64 {

@@ -544,3 +544,510 @@ fn cancellation_prevents_delivery_after_decryption() {
     ));
     assert!(harness.tun.borrow().written.is_empty());
 }
+
+impl Harness {
+    fn grant_r2c(&mut self) {
+        self.server
+            .borrow_mut()
+            .grant_forwarding_addresses(
+                SESSION,
+                Some(Ipv4Addr::from(CLIENT_V4)),
+                Some(Ipv6Addr::from(CLIENT_V6)),
+                BTreeSet::from([1]),
+            )
+            .unwrap();
+    }
+
+    fn r2c_packet(&mut self, packet: &[u8], now: Instant) -> (FrameHeader, Vec<u8>) {
+        let outbound = self
+            .server
+            .borrow_mut()
+            .prepare_r2c_packet(SESSION, packet, now)
+            .unwrap();
+        assert_eq!(outbound.peer, peer());
+        let cipher = self.server.borrow().sessions[&SESSION].r2c.clone();
+        cipher.open_frame(&outbound.wire).unwrap()
+    }
+
+    fn client_ack(&self, client_packet_sequence: u64, acknowledged: &FrameHeader) -> Vec<u8> {
+        let cipher = self.server.borrow().sessions[&SESSION].c2r.clone();
+        let header = FrameHeader {
+            magic: protocol::MAGIC,
+            version: protocol::VERSION,
+            frame_type: FrameType::Ack,
+            flags: protocol::FLAG_ENCRYPTED,
+            path_id: acknowledged.path_id,
+            fragment_index: 0,
+            fragment_count: 1,
+            session_id: SESSION,
+            packet_sequence: client_packet_sequence,
+            stream_sequence: acknowledged.packet_sequence,
+            message_id: 0,
+            payload_length: 0,
+            reserved: 0,
+        };
+        let payload = protocol::encode_ack_payload(
+            acknowledged.packet_sequence,
+            acknowledged.stream_sequence,
+            acknowledged.stream_sequence,
+            acknowledged.path_id,
+            0,
+        );
+        cipher.seal_frame(&header, &payload).unwrap()
+    }
+}
+
+#[test]
+fn r2c_ipv4_ipv6_data_uses_existing_wire_and_authenticated_acks() {
+    let mut harness = Harness::with_psk();
+    assert_eq!(harness.handshake(Some(&psk()), None), 1);
+    harness.grant_r2c();
+    let now = Instant::now();
+    let packets = [ipv4(REMOTE_V4, CLIENT_V4), ipv6(REMOTE_V6, CLIENT_V6)];
+    for (index, packet) in packets.iter().enumerate() {
+        harness.tun.borrow_mut().incoming.push_back(packet.clone());
+        assert!(harness.bridge.poll_tun_once().unwrap());
+        assert!(harness.bridge.drain_to_client_once().unwrap());
+        let mock_sent = harness.network_sent.borrow()[index].1.clone();
+        assert_eq!(mock_sent, *packet);
+        let (header, plaintext) = harness.r2c_packet(&mock_sent, now);
+        assert_eq!(header.frame_type, FrameType::Data);
+        assert_eq!(header.fragment_index, 0);
+        assert_eq!(header.fragment_count, 1);
+        assert_eq!(header.stream_sequence, index as u64 + 1);
+        assert_eq!(plaintext, *packet);
+        assert_eq!(
+            harness.server.borrow().sessions[&SESSION]
+                .r2c_transport
+                .pending_count(),
+            1
+        );
+        let ack = harness.client_ack(index as u64 + 1, &header);
+        assert!(harness.deliver_client_wire(&ack).0.is_none()); // No ACK of ACK.
+        assert_eq!(
+            harness.server.borrow().sessions[&SESSION]
+                .r2c_transport
+                .pending_count(),
+            0
+        );
+    }
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION].outgoing_packet_seq,
+        2
+    );
+}
+
+#[test]
+fn r2c_retries_use_fresh_nonce_and_delayed_or_duplicate_acks_are_safe() {
+    let mut harness = Harness::with_psk();
+    assert_eq!(harness.handshake(Some(&psk()), None), 1);
+    harness.grant_r2c();
+    let now = Instant::now();
+    let packet = ipv4(REMOTE_V4, CLIENT_V4);
+    let (first, _) = harness.r2c_packet(&packet, now);
+    let retry = harness
+        .server
+        .borrow_mut()
+        .retry_r2c_due(SESSION, now + r2c_transport::RETRY_AFTER)
+        .unwrap();
+    assert_eq!(retry.len(), 1);
+    let cipher = harness.server.borrow().sessions[&SESSION].r2c.clone();
+    let (second, retry_plaintext) = cipher.open_frame(&retry[0].wire).unwrap();
+    assert_eq!(retry_plaintext, packet);
+    assert!(second.packet_sequence > first.packet_sequence);
+    assert_eq!(second.stream_sequence, first.stream_sequence);
+    assert_eq!(second.message_id, first.message_id);
+    assert_eq!(second.path_id, first.path_id);
+
+    let mut tampered = harness.client_ack(1, &second);
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(harness.deliver_client_wire(&tampered).0.is_none());
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION]
+            .r2c_transport
+            .pending_count(),
+        1
+    );
+    let good = harness.client_ack(1, &first); // An earlier attempt can still be acknowledged.
+    assert!(harness.deliver_client_wire(&good).0.is_none());
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION]
+            .r2c_transport
+            .pending_count(),
+        0
+    );
+    assert!(harness.deliver_client_wire(&good).0.is_none()); // Replayed encrypted ACK.
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION].replayed_frames,
+        1
+    );
+    let fresh_duplicate = harness.client_ack(2, &second);
+    assert!(harness.deliver_client_wire(&fresh_duplicate).0.is_none());
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION]
+            .r2c_transport
+            .pending_count(),
+        0
+    );
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION].outgoing_packet_seq,
+        2
+    );
+}
+
+#[test]
+fn r2c_timeout_expires_bounded_attempts_and_rejects_wrong_ack() {
+    let mut harness = Harness::with_psk();
+    assert_eq!(harness.handshake(Some(&psk()), None), 1);
+    harness.grant_r2c();
+    let now = Instant::now();
+    let packet = ipv6(REMOTE_V6, CLIENT_V6);
+    let (first, _) = harness.r2c_packet(&packet, now);
+    let mut wrong_payload = protocol::encode_ack_payload(
+        first.packet_sequence,
+        first.stream_sequence + 1,
+        0,
+        first.path_id,
+        0,
+    );
+    let cipher = harness.server.borrow().sessions[&SESSION].c2r.clone();
+    let mut wrong_header = FrameHeader {
+        magic: protocol::MAGIC,
+        version: protocol::VERSION,
+        frame_type: FrameType::Ack,
+        flags: protocol::FLAG_ENCRYPTED,
+        path_id: first.path_id,
+        fragment_index: 0,
+        fragment_count: 1,
+        session_id: SESSION,
+        packet_sequence: 1,
+        stream_sequence: first.packet_sequence,
+        message_id: 0,
+        payload_length: 0,
+        reserved: 0,
+    };
+    let wrong = cipher.seal_frame(&wrong_header, &wrong_payload).unwrap();
+    assert!(harness.deliver_client_wire(&wrong).0.is_none());
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION]
+            .r2c_transport
+            .pending_count(),
+        1
+    );
+    wrong_header.packet_sequence = 2;
+    wrong_payload[24] = first.path_id.wrapping_add(1);
+    let wrong_path = cipher.seal_frame(&wrong_header, &wrong_payload).unwrap();
+    assert!(harness.deliver_client_wire(&wrong_path).0.is_none());
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION]
+            .r2c_transport
+            .pending_count(),
+        1
+    );
+
+    for attempt in 1..=r2c_transport::MAX_RETRIES {
+        let due = now + r2c_transport::RETRY_AFTER * u32::from(attempt);
+        assert_eq!(
+            harness
+                .server
+                .borrow_mut()
+                .retry_r2c_due(SESSION, due)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    let expiry = now + r2c_transport::RETRY_AFTER * u32::from(r2c_transport::MAX_RETRIES + 1);
+    assert!(harness
+        .server
+        .borrow_mut()
+        .retry_r2c_due(SESSION, expiry)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION]
+            .r2c_transport
+            .pending_count(),
+        0
+    );
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION]
+            .r2c_transport
+            .pending_bytes(),
+        0
+    );
+}
+
+#[test]
+fn r2c_requires_granted_owner_path_and_bounded_authenticated_session() {
+    let mut anonymous = Harness::new(
+        RelayConfig::default(),
+        None,
+        ForwardingConfig {
+            enabled: true,
+            ..ForwardingConfig::default()
+        },
+    );
+    assert_eq!(anonymous.handshake(None, None), 1);
+    assert_eq!(
+        anonymous.server.borrow_mut().grant_forwarding_addresses(
+            SESSION,
+            Some(Ipv4Addr::from(CLIENT_V4)),
+            None,
+            BTreeSet::from([1]),
+        ),
+        Err(R2cError::Unauthorized)
+    );
+    assert!(matches!(
+        anonymous.server.borrow_mut().prepare_r2c_packet(
+            SESSION,
+            &ipv4(REMOTE_V4, CLIENT_V4),
+            Instant::now()
+        ),
+        Err(R2cError::Unauthorized)
+    ));
+
+    let mut harness = Harness::with_psk();
+    assert_eq!(harness.handshake(Some(&psk()), None), 1);
+    let now = Instant::now();
+    assert!(matches!(
+        harness
+            .server
+            .borrow_mut()
+            .prepare_r2c_packet(SESSION, &ipv4(REMOTE_V4, CLIENT_V4), now),
+        Err(R2cError::NoAddressGrant)
+    ));
+    harness.grant_r2c();
+    let mut malformed = ipv4(REMOTE_V4, CLIENT_V4);
+    malformed[2..4].copy_from_slice(&25u16.to_be_bytes());
+    assert!(matches!(
+        harness
+            .server
+            .borrow_mut()
+            .prepare_r2c_packet(SESSION, &malformed, now),
+        Err(R2cError::InvalidPacket(_))
+    ));
+    assert!(matches!(
+        harness.server.borrow_mut().prepare_r2c_packet(
+            SESSION,
+            &ipv4(REMOTE_V4, [10, 77, 0, 9]),
+            now
+        ),
+        Err(R2cError::WrongDestination)
+    ));
+    let packet = ipv4(REMOTE_V4, CLIENT_V4);
+    for _ in 0..r2c_transport::MAX_PENDING_FRAMES {
+        harness
+            .server
+            .borrow_mut()
+            .prepare_r2c_packet(SESSION, &packet, now)
+            .unwrap();
+    }
+    let before = harness.server.borrow().sessions[&SESSION].outgoing_packet_seq;
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION]
+            .r2c_transport
+            .pending_count(),
+        r2c_transport::MAX_PENDING_FRAMES
+    );
+    assert!(matches!(
+        harness
+            .server
+            .borrow_mut()
+            .prepare_r2c_packet(SESSION, &packet, now),
+        Err(R2cError::QueueFull)
+    ));
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION].outgoing_packet_seq,
+        before
+    );
+
+    let mut close_payload = [0u8; protocol::CONTROL_PAYLOAD_SIZE];
+    close_payload[1] = 1;
+    let close = harness.wire(FrameType::Control, &close_payload, 1, 0);
+    assert!(harness.deliver_client_wire(&close).0.is_some());
+    assert!(!harness.server.borrow().sessions.contains_key(&SESSION));
+    assert!(matches!(
+        harness
+            .server
+            .borrow_mut()
+            .prepare_r2c_packet(SESSION, &packet, now),
+        Err(R2cError::Unauthorized)
+    ));
+}
+
+#[test]
+fn r2c_expired_session_and_unconsented_path_fail_closed() {
+    let mut harness = Harness::with_psk();
+    assert_eq!(harness.handshake(Some(&psk()), None), 1);
+    harness
+        .server
+        .borrow_mut()
+        .grant_forwarding_addresses(
+            SESSION,
+            Some(Ipv4Addr::from(CLIENT_V4)),
+            None,
+            BTreeSet::from([2]),
+        )
+        .unwrap();
+    let packet = ipv4(REMOTE_V4, CLIENT_V4);
+    assert!(matches!(
+        harness
+            .server
+            .borrow_mut()
+            .prepare_r2c_packet(SESSION, &packet, Instant::now()),
+        Err(R2cError::NoEligiblePath)
+    ));
+    harness.grant_r2c();
+    let now = Instant::now();
+    harness
+        .server
+        .borrow_mut()
+        .prepare_r2c_packet(SESSION, &packet, now)
+        .unwrap();
+    let expired = now + Duration::from_secs(61);
+    assert!(matches!(
+        harness.server.borrow_mut().retry_r2c_due(SESSION, expired),
+        Err(R2cError::Unauthorized)
+    ));
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION]
+            .r2c_transport
+            .pending_count(),
+        0
+    );
+    assert!(harness.server.borrow().sessions[&SESSION]
+        .r2c_transport
+        .grant
+        .is_none());
+}
+
+#[test]
+fn r2c_data_and_relay_acks_share_one_outbound_packet_sequence() {
+    let mut harness = Harness::with_psk();
+    assert_eq!(harness.handshake(Some(&psk()), None), 1);
+    harness.grant_r2c();
+    let c2r = harness.wire(FrameType::Data, &ipv4(CLIENT_V4, REMOTE_V4), 1, 1);
+    let (ack_wire, accepted) = harness.deliver_client_wire(&c2r);
+    assert_eq!(accepted.len(), 1);
+    assert!(accepted[0].is_ok());
+    let cipher = harness.server.borrow().sessions[&SESSION].r2c.clone();
+    let (ack_header, _) = cipher.open_frame(&ack_wire.unwrap()).unwrap();
+    assert_eq!(ack_header.packet_sequence, 1);
+    let (data_header, _) = harness.r2c_packet(&ipv4(REMOTE_V4, CLIENT_V4), Instant::now());
+    assert_eq!(data_header.packet_sequence, 2);
+    let client_ack = harness.client_ack(2, &data_header);
+    assert!(harness.deliver_client_wire(&client_ack).0.is_none());
+    let c2r_next = harness.wire(FrameType::Data, &ipv6(CLIENT_V6, REMOTE_V6), 3, 2);
+    let (ack_wire, accepted) = harness.deliver_client_wire(&c2r_next);
+    assert_eq!(accepted.len(), 1);
+    assert!(accepted[0].is_ok());
+    let (ack_header, _) = cipher.open_frame(&ack_wire.unwrap()).unwrap();
+    assert_eq!(ack_header.packet_sequence, 3);
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION].outgoing_packet_seq,
+        3
+    );
+}
+
+#[test]
+fn r2c_return_path_requires_authenticated_observation_and_freshness() {
+    let mut harness = Harness::with_psk();
+    assert_eq!(harness.handshake(Some(&psk()), None), 1);
+    harness
+        .server
+        .borrow_mut()
+        .grant_forwarding_addresses(
+            SESSION,
+            Some(Ipv4Addr::from(CLIENT_V4)),
+            None,
+            BTreeSet::from([2]),
+        )
+        .unwrap();
+    let packet = ipv4(REMOTE_V4, CLIENT_V4);
+    assert!(matches!(
+        harness
+            .server
+            .borrow_mut()
+            .prepare_r2c_packet(SESSION, &packet, Instant::now()),
+        Err(R2cError::NoEligiblePath)
+    ));
+    let c2r_cipher = harness.server.borrow().sessions[&SESSION].c2r.clone();
+    let header = FrameHeader {
+        magic: protocol::MAGIC,
+        version: protocol::VERSION,
+        frame_type: FrameType::Heartbeat,
+        flags: protocol::FLAG_ENCRYPTED,
+        path_id: 2,
+        fragment_index: 0,
+        fragment_count: 1,
+        session_id: SESSION,
+        packet_sequence: 1,
+        stream_sequence: 0,
+        message_id: 0,
+        payload_length: 0,
+        reserved: 0,
+    };
+    let heartbeat = c2r_cipher
+        .seal_frame(&header, &[0; protocol::HEARTBEAT_PAYLOAD_SIZE])
+        .unwrap();
+    let alternate_peer: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+    let mut tampered = heartbeat.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(harness
+        .server
+        .borrow_mut()
+        .handle_datagram(&tampered, alternate_peer)
+        .is_none());
+    assert!(matches!(
+        harness
+            .server
+            .borrow_mut()
+            .prepare_r2c_packet(SESSION, &packet, Instant::now()),
+        Err(R2cError::NoEligiblePath)
+    ));
+    assert!(harness
+        .server
+        .borrow_mut()
+        .handle_datagram(&heartbeat, alternate_peer)
+        .is_some());
+    let now = Instant::now();
+    let outbound = harness
+        .server
+        .borrow_mut()
+        .prepare_r2c_packet(SESSION, &packet, now)
+        .unwrap();
+    assert_eq!(outbound.peer, alternate_peer);
+    let r2c_cipher = harness.server.borrow().sessions[&SESSION].r2c.clone();
+    let (sent_header, plaintext) = r2c_cipher.open_frame(&outbound.wire).unwrap();
+    assert_eq!(sent_header.path_id, 2);
+    assert_eq!(plaintext, packet);
+    assert!(matches!(
+        harness
+            .server
+            .borrow_mut()
+            .retry_r2c_due(SESSION, now + Duration::from_secs(31)),
+        Err(R2cError::NoEligiblePath)
+    ));
+    assert_eq!(
+        harness.server.borrow().sessions[&SESSION]
+            .r2c_transport
+            .pending_count(),
+        0
+    );
+}
+
+#[test]
+fn legacy_anonymous_ack_response_remains_unchanged() {
+    let mut harness = Harness::new(
+        RelayConfig::default(),
+        None,
+        ForwardingConfig {
+            enabled: true,
+            ..ForwardingConfig::default()
+        },
+    );
+    assert_eq!(harness.handshake(None, None), 1);
+    let ack = harness.wire(FrameType::Ack, &[0; protocol::ACK_PAYLOAD_SIZE], 1, 0);
+    assert!(harness.deliver_client_wire(&ack).0.is_some());
+}
