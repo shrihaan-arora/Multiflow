@@ -214,7 +214,10 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
     public func attachLiveSession() async {
         guard let transportClient else { return }
         if let ctx = await transportClient.activeSessionSecurityContext() {
-            configureInboundSecurity(sessionId: ctx.sessionId, cipher: ctx.relayToClientCipher)
+            if r2cSessionId != ctx.sessionId {
+                configureInboundSecurity(sessionId: ctx.sessionId, cipher: ctx.relayToClientCipher)
+            }
+            sessionEstablished = true
         }
         await transportClient.registerInboundDataHandler { [weak self] datagram, pathId in
             try? await self?.ingestR2CDatagram(datagram, receivedPathId: pathId)
@@ -334,8 +337,11 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
             let activeCtx = await transportClient.activeSessionSecurityContext()
             if activeCtx == nil {
                 sessionEstablished = false
-            } else if activeCtx?.sessionId != r2cSessionId, let ctx = activeCtx {
-                configureInboundSecurity(sessionId: ctx.sessionId, cipher: ctx.relayToClientCipher)
+            } else if let ctx = activeCtx {
+                if ctx.sessionId != r2cSessionId {
+                    configureInboundSecurity(sessionId: ctx.sessionId, cipher: ctx.relayToClientCipher)
+                }
+                sessionEstablished = true
             }
         }
 

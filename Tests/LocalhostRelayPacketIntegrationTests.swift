@@ -179,6 +179,235 @@ final class LocalhostRelayPacketIntegrationTests: XCTestCase {
         await adapter2.close()
     }
 
+    func testMockTunWorkerIPv4AndIPv6RoundTripAndAckAcceptance() async throws {
+        let harness = try await StartedRustLab.launch(mockTunWorker: true)
+        defer { harness.stop() }
+
+        let config = TransportConfiguration(
+            mode: .remoteRelayUDP,
+            schedulingMode: .latencyWeightedAggregate,
+            maxPayloadPerFrame: 1280,
+            relayIdentityPublicKey: harness.pinnedPub,
+            requireRelayAuthentication: true,
+            preSharedKey: harness.pskData,
+            allowMeteredPaths: false
+        )
+        let client = TransportClient(configuration: config, origin: .remoteRelayInterfacePinned, relay: nil)
+        let udpPath = InterfacePinnedUDPPath(
+            pathId: 1,
+            label: "Loopback Mock-TUN Lab",
+            interfaceName: "lo0",
+            isMetered: false,
+            relayHost: "127.0.0.1",
+            relayPort: harness.port
+        )
+        try await udpPath.connect(timeoutSeconds: 3.0)
+        await client.registerPath(udpPath)
+
+        let adapter = MultiflowPacketTransportAdapter(
+            transportClient: client,
+            consentPolicy: TransportPathConsentPolicy(allowWiFi: true, allowMeteredUSB: false)
+        )
+        let sessionId = try await client.establishSession()
+        await adapter.attachLiveSession()
+        try await adapter.assignInnerAddresses(try InnerAddressAssignment.localhostLab(sessionId: sessionId))
+
+        let validator = PacketValidator(maxPacketBytes: 1280)
+
+        // 1. IPv4 Swift -> Rust -> ChannelTun mock worker -> Rust -> Swift
+        let srcV4: [UInt8] = [10, 77, 0, 2]
+        let dstV4: [UInt8] = [198, 51, 100, 20]
+        let v4Packet = try validator.validate(
+            Self.sampleIPv4Packet(src: srcV4, dst: dstV4, payload: Data("mock-tun-v4".utf8))
+        )
+        try await adapter.sendPacket(v4Packet)
+
+        let rxV4 = try await Self.receiveWithTimeout(adapter: adapter, timeoutSeconds: 3.0)
+        let validatedRxV4 = try validator.validate(rxV4)
+        XCTAssertEqual(validatedRxV4.family, .ipv4)
+        XCTAssertEqual(Array(rxV4[12..<16]), dstV4)
+        XCTAssertEqual(Array(rxV4[16..<20]), srcV4)
+
+        // 2. IPv6 Swift -> Rust -> ChannelTun mock worker -> Rust -> Swift
+        let srcV6: [UInt8] = [0xfd, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        let dstV6: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20]
+        let v6Packet = try validator.validate(
+            Self.sampleIPv6Packet(src: srcV6, dst: dstV6, payload: Data("mock-tun-v6".utf8))
+        )
+        try await adapter.sendPacket(v6Packet)
+
+        let rxV6 = try await Self.receiveWithTimeout(adapter: adapter, timeoutSeconds: 3.0)
+        let validatedRxV6 = try validator.validate(rxV6)
+        XCTAssertEqual(validatedRxV6.family, .ipv6)
+        XCTAssertEqual(Array(rxV6[8..<24]), dstV6)
+        XCTAssertEqual(Array(rxV6[24..<40]), srcV6)
+
+        let metrics = await adapter.metricsSnapshot()
+        XCTAssertEqual(metrics.outboundSent, 2)
+        XCTAssertEqual(metrics.inboundDelivered, 2)
+        XCTAssertEqual(metrics.inboundAcksSent, 2)
+        XCTAssertEqual(metrics.inboundAckFailures, 0)
+        XCTAssertEqual(metrics.inboundAuthFailures, 0)
+        XCTAssertEqual(metrics.inboundReplayRejected, 0)
+
+        await adapter.close()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let logs = harness.collectStdoutLogs()
+        XCTAssertFalse(logs.contains("ack_reject"), "Rust mock-TUN relay must accept Swift's authenticated R2C ACKs: \(logs)")
+    }
+
+    func testMockTunWorkerSecurityRevocationSpoofingReconnectAndCancellation() async throws {
+        let harness = try await StartedRustLab.launch(mockTunWorker: true)
+        defer { harness.stop() }
+
+        // 1. Wrong PSK rejected by Rust relay
+        let wrongConfig = TransportConfiguration(
+            mode: .remoteRelayUDP,
+            maxPayloadPerFrame: 1280,
+            relayIdentityPublicKey: harness.pinnedPub,
+            requireRelayAuthentication: true,
+            preSharedKey: Data(repeating: 0x55, count: 32),
+            allowMeteredPaths: false
+        )
+        let wrongClient = TransportClient(configuration: wrongConfig, origin: .remoteRelayInterfacePinned, relay: nil)
+        let wrongPath = InterfacePinnedUDPPath(
+            pathId: 1, label: "Wrong PSK", interfaceName: "lo0", isMetered: false,
+            relayHost: "127.0.0.1", relayPort: harness.port
+        )
+        try await wrongPath.connect(timeoutSeconds: 3.0)
+        await wrongClient.registerPath(wrongPath)
+        do {
+            _ = try await wrongClient.establishSession()
+            XCTFail("Expected handshake failure with wrong PSK")
+        } catch {}
+        await wrongClient.closeSession()
+
+        // 2. Valid session 1: test Swift & Rust spoofed-address rejection, replay, corruption, cancellation, revocation
+        let goodConfig = TransportConfiguration(
+            mode: .remoteRelayUDP,
+            maxPayloadPerFrame: 1280,
+            relayIdentityPublicKey: harness.pinnedPub,
+            requireRelayAuthentication: true,
+            preSharedKey: harness.pskData,
+            allowMeteredPaths: false
+        )
+        let client1 = TransportClient(configuration: goodConfig, origin: .remoteRelayInterfacePinned, relay: nil)
+        let path1 = InterfacePinnedUDPPath(
+            pathId: 1, label: "Mock-TUN Session 1", interfaceName: "lo0", isMetered: false,
+            relayHost: "127.0.0.1", relayPort: harness.port
+        )
+        try await path1.connect(timeoutSeconds: 3.0)
+        await client1.registerPath(path1)
+
+        let adapter1 = MultiflowPacketTransportAdapter(transportClient: client1)
+        let validator = PacketValidator(maxPacketBytes: 1280)
+
+        // 2a. Unassigned-ownership adapter sends spoofed IPv4 to Rust -> Rust mock-TUN drops it (no echo)
+        let spoofedV4 = try validator.validate(
+            Self.sampleIPv4Packet(src: [10, 77, 0, 99], dst: [198, 51, 100, 20], payload: Data("spoof-rust".utf8))
+        )
+        try await adapter1.sendPacket(spoofedV4)
+        do {
+            _ = try await Self.receiveWithTimeout(adapter: adapter1, timeoutSeconds: 0.35)
+            XCTFail("Rust mock-TUN lab must drop spoofed inner source IP")
+        } catch is CancellationError {}
+
+        // 2b. Bind inner address ownership in Swift and verify Swift rejects spoofed source locally
+        let ctx1 = await client1.activeSessionSecurityContext()
+        let session1Id = try XCTUnwrap(ctx1?.sessionId)
+        let r2cCipher1 = try XCTUnwrap(ctx1?.relayToClientCipher)
+        try await adapter1.assignInnerAddresses(try InnerAddressAssignment.localhostLab(sessionId: session1Id))
+        do {
+            try await adapter1.sendPacket(spoofedV4)
+            XCTFail("Swift adapter must reject spoofed source IP when inner address ownership is active")
+        } catch let err as TunnelAddressConfigError {
+            XCTAssertEqual(err, .unauthorizedSourceAddress(family: .ipv4))
+        }
+
+        // 2c. Replay & packet corruption rejection on real session cipher
+        let validR2CPayload = Self.sampleIPv4Packet(src: [198, 51, 100, 20], dst: [10, 77, 0, 2], payload: Data("r2c-check".utf8))
+        let forgedFrame = try FrameEncoder.encode(
+            frameType: .data,
+            flags: .encrypted,
+            sessionId: session1Id,
+            pathId: 1,
+            packetSequence: 9001,
+            streamSequence: 1,
+            messageId: 9001,
+            payload: validR2CPayload,
+            cipher: r2cCipher1
+        )
+        try await adapter1.ingestR2CDatagram(forgedFrame, receivedPathId: 1)
+        _ = try await Self.receiveWithTimeout(adapter: adapter1, timeoutSeconds: 1.0)
+
+        // Replay same packetSequence -> rejected
+        do {
+            try await adapter1.ingestR2CDatagram(forgedFrame, receivedPathId: 1)
+            XCTFail("Expected replay rejection")
+        } catch let err as PacketTransportAdapterError {
+            XCTAssertEqual(err, .replayedPacketSequence(9001))
+        }
+
+        // Corrupt ciphertext byte -> AEAD auth failure
+        var corruptedFrame = forgedFrame
+        corruptedFrame[corruptedFrame.count - 1] ^= 0xFF
+        do {
+            try await adapter1.ingestR2CDatagram(corruptedFrame, receivedPathId: 1)
+            XCTFail("Expected AEAD failure on corrupted datagram")
+        } catch let err as PacketTransportAdapterError {
+            if case .authenticationFailed = err {} else {
+                XCTFail("Unexpected error: \(err)")
+            }
+        }
+
+        // 2d. Cancellation of receivePacket() waiter
+        let receiveTask = Task {
+            try await adapter1.receivePacket()
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        receiveTask.cancel()
+        do {
+            _ = try await receiveTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+
+        // 2e. Revoke session -> stale queued/outbound packet fails closed
+        await adapter1.revokeSession(session1Id)
+        let validV4 = try validator.validate(
+            Self.sampleIPv4Packet(src: [10, 77, 0, 2], dst: [198, 51, 100, 20], payload: Data("stale".utf8))
+        )
+        do {
+            try await adapter1.sendPacket(validV4)
+            XCTFail("Expected stale send after revocation to fail closed")
+        } catch let err as TunnelAddressConfigError {
+            XCTAssertEqual(err, .noActiveAddressAssignment)
+        }
+
+        await adapter1.close()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // 3. Reconnect fresh session 2 -> Rust mock-TUN accepts and echoes IPv4 cleanly
+        let client2 = TransportClient(configuration: goodConfig, origin: .remoteRelayInterfacePinned, relay: nil)
+        let path2 = InterfacePinnedUDPPath(
+            pathId: 1, label: "Mock-TUN Session 2", interfaceName: "lo0", isMetered: false,
+            relayHost: "127.0.0.1", relayPort: harness.port
+        )
+        try await path2.connect(timeoutSeconds: 3.0)
+        await client2.registerPath(path2)
+        let adapter2 = MultiflowPacketTransportAdapter(transportClient: client2)
+        let session2Id = try await client2.establishSession()
+        await adapter2.attachLiveSession()
+        try await adapter2.assignInnerAddresses(try InnerAddressAssignment.localhostLab(sessionId: session2Id))
+
+        let reconnectV4 = try validator.validate(
+            Self.sampleIPv4Packet(src: [10, 77, 0, 2], dst: [198, 51, 100, 20], payload: Data("reconnect-ok".utf8))
+        )
+        try await adapter2.sendPacket(reconnectV4)
+        let rx2 = try await Self.receiveWithTimeout(adapter: adapter2, timeoutSeconds: 3.0)
+        XCTAssertEqual(Array(rx2[16..<20]), [10, 77, 0, 2])
+        await adapter2.close()
+    }
+
     // MARK: - Helpers
 
     private struct StartedRustLab {
@@ -189,7 +418,7 @@ final class LocalhostRelayPacketIntegrationTests: XCTestCase {
         let pinnedPub: Data
         let pskData: Data
 
-        static func launch() async throws -> StartedRustLab {
+        static func launch(mockTunWorker: Bool = false) async throws -> StartedRustLab {
             guard let relayBinaryURL = locateRelayBinary() else {
                 throw XCTSkip("multiflow-relay binary not found; build Relay/multiflow-relay first")
             }
@@ -223,6 +452,7 @@ final class LocalhostRelayPacketIntegrationTests: XCTestCase {
             )
             cfgObj["ip_forwarding_authorization"] = "verified_credential_only"
             cfgObj["localhost_packet_lab"] = [
+                "mock_tun_worker": mockTunWorker,
                 "assignments": [
                     [
                         "ipv4": "10.77.0.2",
