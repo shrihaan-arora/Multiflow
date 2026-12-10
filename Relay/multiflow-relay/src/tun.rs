@@ -41,7 +41,11 @@ pub(crate) struct TunDevice<I: Read + Write> {
 }
 
 impl<I: Read + Write> TunDevice<I> {
-    fn with_io(config: &TunConfig, io: I) -> Result<Self, String> {
+    pub(crate) fn mtu(&self) -> usize {
+        self.mtu
+    }
+
+    pub(crate) fn with_io(config: &TunConfig, io: I) -> Result<Self, String> {
         config.validate()?;
         Ok(Self {
             io,
@@ -116,6 +120,27 @@ pub(crate) fn validate_ip_packet(packet: &[u8], mtu: usize) -> Result<(), &'stat
 
 #[cfg(target_os = "linux")]
 impl TunDevice<File> {
+    /// For the cancellable worker only. Does not configure addresses or routes.
+    pub fn open_nonblocking(config: &TunConfig) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        if config.mtu != 1280 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "worker requires 1280-byte inner MTU",
+            ));
+        }
+        let device = Self::open(config)?;
+        let fd = device.io.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(device)
+    }
+
     pub fn open(config: &TunConfig) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
 

@@ -1,8 +1,8 @@
 #![cfg_attr(not(test), allow(dead_code))] // The live wire/TUN integration is gated on a client contract.
 
 //! Opt-in, bounded packet bridge. It receives complete packets only after the
-//! transport's authentication, AEAD, replay, and reassembly checks. No live
-//! transport calls this module until the bidirectional DATA contract is agreed.
+//! transport's authentication, AEAD, replay, and reassembly checks. The
+//! localhost lab calls this module; real Linux TUN forwarding remains disabled.
 
 use crate::tun::{validate_ip_packet, TunDevice};
 use serde::{Deserialize, Serialize};

@@ -5,6 +5,7 @@ mod r2c_transport;
 mod reassembly;
 mod replay;
 mod tun;
+mod tun_worker;
 
 use crate::packet_forwarder::ForwardingAuthPolicy;
 use crate::protocol::{

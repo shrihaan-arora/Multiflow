@@ -2,6 +2,10 @@
 
 Standalone, authenticated UDP multipath relay written in Rust for Linux (`Ubuntu Server 24.04 LTS` `x86_64` and `arm64`) and macOS cross-language interoperability testing.
 
+## Linux TUN worker staging
+
+The disabled-by-default cancellable TUN worker and disposable namespace check are described in [LINUX_TUN_WORKER.md](LINUX_TUN_WORKER.md). No live forwarding or system networking is enabled.
+
 ## Loopback packet lab
 
 For unprivileged, authenticated IPv4/IPv6 DATA and R2C ACK round trips, see [LOCALHOST_LAB.md](LOCALHOST_LAB.md). This explicit config mode binds only to loopback and uses an in-memory echo device. It never opens TUN or enables routes, NAT, or public forwarding. The default benchmark serve path is unchanged.

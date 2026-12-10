@@ -55,3 +55,5 @@ The existing ACK is frame type `3` with a 36-byte plaintext payload: acknowledge
 The in-process harness and loopback UDP lab prove raw IPv4/IPv6 C2R flow through the real handshake/AEAD/replay/reassembly into mock TUN and R2C encoding/decryption through existing v2 framing. It covers authorization, address ownership, ACK/retry/replay/tampering, disconnect, expiry, malformed packets, path consent/freshness, queue limits, and cancellation. It does **not** prove a macOS R2C receiver, production UDP send behavior under real network conditions, production address provisioning, physical multipath, or internet routing. Those require a client/relay agreement and physical Linux/macOS tests before live forwarding can be enabled.
 
 See [LOCALHOST_LAB.md](LOCALHOST_LAB.md) for opt-in configuration, real UDP test commands, address-ownership rules, and the exact macOS adapter gap.
+
+Sprint 7 adds a bounded `ChannelTun`/TUN worker behind the existing `PacketTun` interface. It is not called by `serve`; see [LINUX_TUN_WORKER.md](LINUX_TUN_WORKER.md) for the namespace procedure and production prerequisites.
