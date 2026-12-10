@@ -238,4 +238,96 @@ final class PacketTransportAdapterTests: XCTestCase {
 
         XCTAssertEqual(sender.snapshot().closeCount, 1)
     }
+
+    func testInboundR2CAckGenerationAndCancellation() async throws {
+        final class MockAckSender: InboundAckSending, @unchecked Sendable {
+            private let lock = NSLock()
+            var acks: [(pkt: UInt64, stream: UInt64, contiguous: UInt64, pathId: UInt8)] = []
+
+            func sendAck(
+                acknowledgedPacketSequence: UInt64,
+                acknowledgedStreamSequence: UInt64,
+                highestContiguousStreamSequence: UInt64,
+                overPathId pathId: UInt8
+            ) async throws {
+                lock.withLock {
+                    acks.append((acknowledgedPacketSequence, acknowledgedStreamSequence, highestContiguousStreamSequence, pathId))
+                }
+            }
+
+            func snapshot() -> [(pkt: UInt64, stream: UInt64, contiguous: UInt64, pathId: UInt8)] {
+                lock.withLock { acks }
+            }
+        }
+
+        let sender = MockOutboundSender()
+        let ackSender = MockAckSender()
+        let sessionId: UInt64 = 0xAABBCCDDEEFF0011
+        let cipher = FrameCipherContext(key: SymmetricKey(size: .bits256), nonceSalt: Data([1, 2, 3, 4]))
+        let adapter = MultiflowPacketTransportAdapter(
+            sender: sender,
+            ackSender: ackSender,
+            r2cSessionId: sessionId,
+            r2cCipher: cipher
+        )
+
+        let v4 = AdapterFixtures.ipv4(payloadSize: 8)
+        let d1 = try AdapterFixtures.sealR2CDatagram(
+            payload: v4,
+            sessionId: sessionId,
+            packetSequence: 10,
+            streamSequence: 1,
+            messageId: 50,
+            pathId: 2,
+            cipher: cipher
+        )
+        try await adapter.ingestR2CDatagram(d1, receivedPathId: 2)
+
+        // Non-DATA frame (e.g. .ack) must be rejected and must NOT generate an ACK-on-ACK
+        let ackDatagram = try FrameEncoder.encode(
+            frameType: .ack,
+            flags: [.encrypted],
+            sessionId: sessionId,
+            pathId: 2,
+            packetSequence: 11,
+            streamSequence: 10,
+            messageId: 0,
+            payload: TransportAckPayload(
+                acknowledgedPacketSequence: 1,
+                acknowledgedStreamSequence: 1,
+                highestContiguousStreamSequence: 1,
+                receivedPathId: 2
+            ).encodeBinary(),
+            cipher: cipher
+        )
+        do {
+            try await adapter.ingestR2CDatagram(ackDatagram, receivedPathId: 2)
+            XCTFail("Expected unsupportedInboundFrameType for ACK")
+        } catch let err as PacketTransportAdapterError {
+            XCTAssertEqual(err, .unsupportedInboundFrameType(.ack))
+        }
+
+        let sentAcks = ackSender.snapshot()
+        XCTAssertEqual(sentAcks.count, 1)
+        XCTAssertEqual(sentAcks.first?.pkt, 10)
+        XCTAssertEqual(sentAcks.first?.stream, 1)
+        XCTAssertEqual(sentAcks.first?.contiguous, 1)
+        XCTAssertEqual(sentAcks.first?.pathId, 2)
+
+        let metrics = await adapter.metricsSnapshot()
+        XCTAssertEqual(metrics.inboundAcksSent, 1)
+        XCTAssertEqual(metrics.inboundAckFailures, 0)
+
+        // Task cancellation unblocks receivePacket() with CancellationError
+        _ = try await adapter.receivePacket() // drain v4
+        let cancelledTask = Task { try await adapter.receivePacket() }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        cancelledTask.cancel()
+        do {
+            _ = try await cancelledTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+    }
 }

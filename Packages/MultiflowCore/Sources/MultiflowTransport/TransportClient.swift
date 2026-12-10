@@ -42,6 +42,7 @@ public actor TransportClient {
     private var currentSnapshot: TransportMetricsSnapshot
     private var continuations: [UUID: AsyncStream<TransportMetricsSnapshot>.Continuation] = [:]
     private var terminatedBeforeRegistration: Set<UUID> = []
+    private var inboundDataHandler: (@Sendable (Data, UInt8) async -> Void)?
 
     public init(
         configuration: TransportConfiguration = .disabledDefault,
@@ -60,7 +61,77 @@ public actor TransportClient {
 
     public func registerPath(_ path: any TransportPathLink) async {
         paths[path.pathId] = path
+        if let udpPath = path as? InterfacePinnedUDPPath {
+            await udpPath.setInboundDatagramHandler(inboundDataHandler)
+        }
         await refreshTelemetry(lastDurationMs: nil)
+    }
+
+    public func registerInboundDataHandler(_ handler: (@Sendable (Data, UInt8) async -> Void)?) async {
+        inboundDataHandler = handler
+        for path in paths.values {
+            if let udpPath = path as? InterfacePinnedUDPPath {
+                await udpPath.setInboundDatagramHandler(handler)
+            }
+        }
+    }
+
+    private var isSessionAuthenticated: Bool {
+        authStatus == .mutualAuthenticated || authStatus == .authenticatedPinnedRelay
+    }
+
+    public func activeSessionSecurityContext() -> (
+        sessionId: UInt64,
+        clientToRelayCipher: FrameCipherContext,
+        relayToClientCipher: FrameCipherContext
+    )? {
+        guard isSessionAuthenticated, let session else { return nil }
+        return (session.sessionId, session.clientToRelayCipher, session.relayToClientCipher)
+    }
+
+    /// Sends an authenticated 36-byte ACK for a received R2C DATA frame without awaiting an ACK back
+    /// (preventing bidirectional ACK loops per `FORWARDING_CONTRACT.md`).
+    public func sendAuthenticatedAck(
+        acknowledgedPacketSequence: UInt64,
+        acknowledgedStreamSequence: UInt64,
+        highestContiguousStreamSequence: UInt64,
+        overPathId pathId: UInt8
+    ) async throws {
+        guard isSessionAuthenticated, let session else {
+            throw TransportClientError.handshakeFailed("No authenticated session for ACK")
+        }
+        let targetPath = paths[pathId] ?? paths.values.first
+        guard let targetPath else {
+            throw TransportClientError.noEligiblePaths
+        }
+        let ackPayload = TransportAckPayload(
+            acknowledgedPacketSequence: acknowledgedPacketSequence,
+            acknowledgedStreamSequence: acknowledgedStreamSequence,
+            highestContiguousStreamSequence: highestContiguousStreamSequence,
+            receivedPathId: targetPath.pathId,
+            echoedTimestampNanos: 0
+        ).encodeBinary()
+
+        let pktSeq = try await session.nextPacketSequence()
+        let ackWire = try FrameEncoder.encode(
+            frameType: .ack,
+            flags: [.encrypted],
+            sessionId: session.sessionId,
+            pathId: targetPath.pathId,
+            fragmentIndex: 0,
+            fragmentCount: 1,
+            packetSequence: pktSeq,
+            streamSequence: acknowledgedPacketSequence,
+            messageId: 0,
+            payload: ackPayload,
+            cipher: session.clientToRelayCipher
+        )
+
+        if let udpPath = targetPath as? InterfacePinnedUDPPath {
+            try await udpPath.sendRawDatagram(ackWire)
+        } else if let forward = makeForwardClosure() {
+            _ = await forward(ackWire, targetPath.pathId)
+        }
     }
 
     public func removePath(pathId: UInt8) async {

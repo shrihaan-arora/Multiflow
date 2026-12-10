@@ -38,17 +38,15 @@ Inbound:  Relay ─▶ TunnelPacketTransport ─▶ PacketValidator ─▶ Bound
 
 ---
 
-## 4. Integration Contract & Missing Shared-Transport Interfaces (`FORWARDING_CONTRACT.md`)
+## 4. Integration Contract & Remaining Live Interop Items (`FORWARDING_CONTRACT.md`)
 
-- **Implemented Adapter (`MultiflowPacketTransportAdapter.swift`):**
-  - Enforces **1 non-empty validated IPv4/IPv6 packet (`<= 1280 B`) per C2R DATA message** without modifying wire format.
-  - Implements R2C AEAD decoding (`FrameDecoder.decode`), 2048-packet `ReplayWindow` checking (after AEAD verification), ordered `ReassemblyBuffer` reassembly, and `PacketValidator` checks before `receivePacket()` delivery.
-  - Enforces Wi-Fi and opt-in iPhone USB path consent (`TransportPathConsentPolicy`).
-- **Missing Shared `MultiflowTransport` / Relay Capabilities (requires coordinated `Packages/MultiflowCore` + `Relay/` work):**
-  1. **Live R2C UDP Receive Loop:** `TransportClient` currently handles synchronous ACKs per `transmit()` and has no inbound R2C `DATA` datagram stream or `receiveDataMessage()` API, nor does it expose the active `TransportSession` R2C `FrameCipherContext` / `sessionId` externally.
-  2. **ACK-on-ACK Suppression:** Per `FORWARDING_CONTRACT.md` §4, the relay currently ACKs ACK frames; both peers must avoid ACKing ACKs before enabling bidirectional DATA + ACK.
-  3. **Inner Address Assignment:** No authenticated inner IPv4 `/32` or IPv6 `/128` provisioning/ownership negotiation exists yet on either `TransportClient` or `multiflow-relay`.
-  4. **Linux `tun0` + NAT Egress:** The relay must wire its mock `PacketForwarder` / `tun0` + `NAT44`/`NAT64` egress to the live UDP loop.
+- **Implemented in `MultiflowTransport` & `MultiflowPacketTransportAdapter.swift` (Sprint 4):**
+  - **Outbound (C2R):** Enforces **1 non-empty validated IPv4/IPv6 packet (`<= 1280 B`) per complete DATA message** without modifying the v2 wire format, preserving `TransportPathConsentPolicy` (Wi-Fi + opt-in iPhone USB).
+  - **Inbound (R2C):** `InterfacePinnedUDPPath` forwards inbound non-ACK/non-handshakeAck frames to `TransportClient.registerInboundDataHandler`, and `MultiflowPacketTransportAdapter.ingestR2CDatagram` verifies ChaCha20-Poly1305 AEAD (`FrameDecoder.decode`) **before** marking a 2048-packet `ReplayWindow`, deduplicates/reassembles via `ReassemblyBuffer`, validates IP headers via `PacketValidator`, and emits an authenticated 36-byte `FrameType.ack` via `TransportClient.sendAuthenticatedAck` (`streamSequence = acknowledgedPacketSequence`, `messageId = 0`, 1 fragment, zero ACK-on-ACK loops).
+- **Remaining Items Before Live Swift ↔ Rust Interoperability:**
+  1. **Rust Relay `serve` Wiring:** Connect Codex's in-process R2C encoder/ACK tracker and `tun0` + `NAT44`/`NAT64` egress to the live UDP loop.
+  2. **Inner Address Assignment:** Provision and authenticate unique inner IPv4 `/32` / IPv6 `/128` addresses per session (`FORWARDING_CONTRACT.md` §6).
+  3. **Apple Provisioning & Route Activation:** Paid Developer ID entitlements (`packet-tunnel-provider-systemextension`) before enabling `PacketTunnelProvider.enablePacketBridge`.
 
 ---
 

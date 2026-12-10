@@ -318,4 +318,43 @@ final class SecurityAndReliabilityTests: XCTestCase {
         }
         XCTAssertTrue(pickedSecondary, "Secondary link should absorb spillover when primary nears cwnd saturation")
     }
+
+    func testTransportClientExposesSessionContextAndSendsAuthenticatedAck() async throws {
+        let relayKey = Curve25519.Signing.PrivateKey()
+        let psk = Data("test-psk-32-bytes-seed-value-002".utf8)
+        let config = TransportConfiguration(
+            mode: .simulatedMultipathLab,
+            relayIdentityPublicKey: relayKey.publicKey.rawRepresentation,
+            requireRelayAuthentication: true,
+            preSharedKey: psk
+        )
+        let relay = TransportRelay(configuration: config, identityPrivateKey: relayKey)
+        let client = TransportClient(configuration: config, origin: .simulated, relay: relay)
+        let path = SimulatedTransportPath(
+            pathId: 1,
+            label: "Wi-Fi",
+            interfaceName: "en0",
+            isMetered: false,
+            profile: SimulatedPathProfile()
+        )
+        await client.registerPath(path)
+
+        let beforeAuth = await client.activeSessionSecurityContext()
+        XCTAssertNil(beforeAuth)
+
+        let sessionId = try await client.establishSession()
+        let ctx = await client.activeSessionSecurityContext()
+        XCTAssertEqual(ctx?.sessionId, sessionId)
+
+        try await client.sendAuthenticatedAck(
+            acknowledgedPacketSequence: 7,
+            acknowledgedStreamSequence: 3,
+            highestContiguousStreamSequence: 3,
+            overPathId: 1
+        )
+
+        await client.closeSession()
+        let afterClose = await client.activeSessionSecurityContext()
+        XCTAssertNil(afterClose)
+    }
 }

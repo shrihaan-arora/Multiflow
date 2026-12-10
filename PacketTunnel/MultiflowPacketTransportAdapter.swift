@@ -49,6 +49,39 @@ public final class TransportClientSender: OutboundTransportSending, @unchecked S
     }
 }
 
+/// Sends an authenticated 36-byte ACK for a replay-accepted R2C DATA frame without awaiting an ACK back.
+public protocol InboundAckSending: Sendable {
+    func sendAck(
+        acknowledgedPacketSequence: UInt64,
+        acknowledgedStreamSequence: UInt64,
+        highestContiguousStreamSequence: UInt64,
+        overPathId pathId: UInt8
+    ) async throws
+}
+
+/// Default `InboundAckSending` backed by `MultiflowTransport.TransportClient`.
+public final class TransportClientAckSender: InboundAckSending, @unchecked Sendable {
+    private let client: TransportClient
+
+    public init(client: TransportClient) {
+        self.client = client
+    }
+
+    public func sendAck(
+        acknowledgedPacketSequence: UInt64,
+        acknowledgedStreamSequence: UInt64,
+        highestContiguousStreamSequence: UInt64,
+        overPathId pathId: UInt8
+    ) async throws {
+        try await client.sendAuthenticatedAck(
+            acknowledgedPacketSequence: acknowledgedPacketSequence,
+            acknowledgedStreamSequence: acknowledgedStreamSequence,
+            highestContiguousStreamSequence: highestContiguousStreamSequence,
+            overPathId: pathId
+        )
+    }
+}
+
 /// Errors emitted by `MultiflowPacketTransportAdapter`.
 public enum PacketTransportAdapterError: Error, LocalizedError, Equatable, Sendable {
     case transportClosed
@@ -92,6 +125,8 @@ public struct PacketTransportAdapterMetrics: Sendable, Equatable {
     public var inboundDuplicatesDropped: UInt64 = 0
     public var inboundValidationRejected: UInt64 = 0
     public var inboundDelivered: UInt64 = 0
+    public var inboundAcksSent: UInt64 = 0
+    public var inboundAckFailures: UInt64 = 0
 
     public init() {}
 }
@@ -107,11 +142,14 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
     private static let logger = Logger(subsystem: "com.multiflow.app.packet-tunnel", category: "PacketTransportAdapter")
 
     private let sender: any OutboundTransportSending
+    private let ackSender: (any InboundAckSending)?
+    private let transportClient: TransportClient?
     private let validator: PacketValidator
     private let maxPacketBytes: Int
     private var consentPolicy: TransportPathConsentPolicy
     private var r2cSessionId: UInt64?
     private var r2cCipher: FrameCipherContext?
+    private var highestContiguousStreamSequence: UInt64 = 0
     private var replayWindow = ReplayWindow(windowSizeBits: 2048)
     private var reassemblyBuffer = ReassemblyBuffer(
         maxWindowFrames: 256,
@@ -131,17 +169,46 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
 
     public init(
         sender: any OutboundTransportSending,
+        ackSender: (any InboundAckSending)? = nil,
         consentPolicy: TransportPathConsentPolicy = TransportPathConsentPolicy(),
         maxPacketBytes: Int = PacketValidator.defaultMaxPacketBytes,
         r2cSessionId: UInt64? = nil,
         r2cCipher: FrameCipherContext? = nil
     ) {
         self.sender = sender
+        self.ackSender = ackSender
+        self.transportClient = nil
         self.consentPolicy = consentPolicy
         self.maxPacketBytes = max(PacketValidator.ipv6HeaderBytes, maxPacketBytes)
         self.validator = PacketValidator(maxPacketBytes: self.maxPacketBytes)
         self.r2cSessionId = r2cSessionId
         self.r2cCipher = r2cCipher
+    }
+
+    public init(
+        transportClient: TransportClient,
+        consentPolicy: TransportPathConsentPolicy = TransportPathConsentPolicy(),
+        maxPacketBytes: Int = PacketValidator.defaultMaxPacketBytes
+    ) {
+        self.sender = TransportClientSender(client: transportClient)
+        self.ackSender = TransportClientAckSender(client: transportClient)
+        self.transportClient = transportClient
+        self.consentPolicy = consentPolicy
+        self.maxPacketBytes = max(PacketValidator.ipv6HeaderBytes, maxPacketBytes)
+        self.validator = PacketValidator(maxPacketBytes: self.maxPacketBytes)
+        self.r2cSessionId = nil
+        self.r2cCipher = nil
+    }
+
+    /// Binds live R2C datagram callbacks and session security context from `TransportClient`.
+    public func attachLiveSession() async {
+        guard let transportClient else { return }
+        if let ctx = await transportClient.activeSessionSecurityContext() {
+            configureInboundSecurity(sessionId: ctx.sessionId, cipher: ctx.relayToClientCipher)
+        }
+        await transportClient.registerInboundDataHandler { [weak self] datagram, pathId in
+            try? await self?.ingestR2CDatagram(datagram, receivedPathId: pathId)
+        }
     }
 
     public func updateConsentPolicy(_ policy: TransportPathConsentPolicy) {
@@ -177,14 +244,16 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         if !sessionEstablished {
             try await sender.ensureActiveSession()
             sessionEstablished = true
+            await attachLiveSession()
         }
         try await sender.sendSingleMessage(packet.rawData)
         metrics.outboundSent &+= 1
     }
 
     /// Verifies AEAD, session binding, 2048-packet replay window, ordered reassembly, and IP packet
-    /// validity for an incoming R2C encrypted datagram before delivering to `receivePacket()`.
-    public func ingestR2CDatagram(_ datagram: Data) throws {
+    /// validity for an incoming R2C encrypted datagram, sending an authenticated 36-byte ACK on
+    /// acceptance without ACKing non-DATA frames.
+    public func ingestR2CDatagram(_ datagram: Data, receivedPathId: UInt8 = 0) async throws {
         guard !isClosed else {
             throw PacketTransportAdapterError.transportClosed
         }
@@ -222,6 +291,25 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         let outcome = reassemblyBuffer.insert(decoded)
         if outcome.droppedDuplicate {
             metrics.inboundDuplicatesDropped &+= 1
+        }
+        if let maxDelivered = outcome.deliveredSequences.max() {
+            highestContiguousStreamSequence = max(highestContiguousStreamSequence, maxDelivered)
+        }
+
+        if let ackSender {
+            let ackPathId = receivedPathId > 0 ? receivedPathId : decoded.header.pathId
+            do {
+                try await ackSender.sendAck(
+                    acknowledgedPacketSequence: decoded.header.packetSequence,
+                    acknowledgedStreamSequence: decoded.header.streamSequence,
+                    highestContiguousStreamSequence: highestContiguousStreamSequence,
+                    overPathId: ackPathId
+                )
+                metrics.inboundAcksSent &+= 1
+            } catch {
+                metrics.inboundAckFailures &+= 1
+                Self.logger.error("Failed to send R2C ACK: \(error.localizedDescription, privacy: .public)")
+            }
         }
 
         for message in outcome.emittedMessages {
@@ -275,6 +363,9 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
             waiter.resume(throwing: PacketTransportAdapterError.transportClosed)
         }
 
+        if let transportClient {
+            await transportClient.registerInboundDataHandler(nil)
+        }
         await sender.closeSession()
         Self.logger.info("MultiflowPacketTransportAdapter closed cleanly")
     }
