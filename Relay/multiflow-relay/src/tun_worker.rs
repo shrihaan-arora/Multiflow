@@ -6,6 +6,7 @@
 
 use crate::packet_forwarder::PacketTun;
 use crate::tun::{validate_ip_packet, TunDevice};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -18,14 +19,58 @@ use std::time::Duration;
 pub(crate) const INNER_MTU: usize = 1280;
 pub(crate) const MAX_CHANNEL_PACKETS: usize = 256;
 
+struct WriteCommand {
+    session_id: u64,
+    epoch: u64,
+    packet: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Permits {
+    next_epoch: u64,
+    read_epoch: u64,
+    active: HashMap<u64, u64>,
+}
+
 pub(crate) struct ChannelTun {
-    to_device: SyncSender<Vec<u8>>,
-    from_device: Receiver<Vec<u8>>,
+    to_device: SyncSender<WriteCommand>,
+    from_device: Receiver<(u64, Vec<u8>)>,
     cancelled: Arc<AtomicBool>,
     fault: Arc<Mutex<Option<io::ErrorKind>>>,
+    authorized: Arc<Mutex<Permits>>,
 }
 
 impl ChannelTun {
+    /// Call only after the relay has verified credentials and installed an address grant.
+    pub fn authorize_session(&mut self, session_id: u64) -> io::Result<()> {
+        let mut permits = self.authorized.lock().expect("worker authorization lock");
+        permits.next_epoch = permits
+            .next_epoch
+            .checked_add(1)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let epoch = permits.next_epoch;
+        permits.active.insert(session_id, epoch);
+        Ok(())
+    }
+
+    pub fn revoke_session(&mut self, session_id: u64) {
+        self.revoke_session_with(session_id, || {});
+    }
+
+    /// Flush a mock device while the worker cannot read or write it. A real
+    /// device must be stopped before reassigning an inner address.
+    pub fn revoke_session_with(&mut self, session_id: u64, flush: impl FnOnce()) {
+        let mut permits = self.authorized.lock().expect("worker authorization lock");
+        permits.active.remove(&session_id);
+        if let Some(next) = permits.read_epoch.checked_add(1) {
+            permits.read_epoch = next;
+        } else {
+            permits.active.clear();
+            self.cancelled.store(true, Ordering::Release);
+        }
+        flush();
+    }
+
     fn ensure_running(&self) -> io::Result<()> {
         if let Some(kind) = *self.fault.lock().expect("worker fault lock") {
             return Err(kind.into());
@@ -40,22 +85,66 @@ impl ChannelTun {
 impl PacketTun for ChannelTun {
     fn read_packet(&mut self) -> io::Result<Vec<u8>> {
         self.ensure_running()?;
-        match self.from_device.try_recv() {
-            Ok(packet) => Ok(packet),
-            Err(TryRecvError::Empty) => Err(io::ErrorKind::WouldBlock.into()),
-            Err(TryRecvError::Disconnected) => Err(io::ErrorKind::BrokenPipe.into()),
+        loop {
+            match self.from_device.try_recv() {
+                Ok((epoch, packet)) => {
+                    if epoch
+                        == self
+                            .authorized
+                            .lock()
+                            .expect("worker authorization lock")
+                            .read_epoch
+                    {
+                        self.ensure_running()?;
+                        return Ok(packet);
+                    }
+                }
+                Err(TryRecvError::Empty) => return Err(io::ErrorKind::WouldBlock.into()),
+                Err(TryRecvError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            }
         }
     }
 
     fn write_packet(&mut self, packet: &[u8]) -> io::Result<()> {
+        let _ = packet;
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn write_packet_for_session(&mut self, session_id: u64, packet: &[u8]) -> io::Result<()> {
         self.ensure_running()?;
+        let permits = self.authorized.lock().expect("worker authorization lock");
+        let epoch = *permits
+            .active
+            .get(&session_id)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
         validate_ip_packet(packet, INNER_MTU)
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-        match self.to_device.try_send(packet.to_vec()) {
+        match self.to_device.try_send(WriteCommand {
+            session_id,
+            epoch,
+            packet: packet.to_vec(),
+        }) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(io::ErrorKind::WouldBlock.into()),
             Err(TrySendError::Disconnected(_)) => Err(io::ErrorKind::BrokenPipe.into()),
         }
+    }
+
+    fn revoke_session(&mut self, session_id: u64) {
+        ChannelTun::revoke_session(self, session_id);
+    }
+
+    fn authorize_session(&mut self, session_id: u64) -> io::Result<()> {
+        ChannelTun::authorize_session(self, session_id)
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.authorized
+            .lock()
+            .expect("worker authorization lock")
+            .active
+            .clear();
     }
 }
 
@@ -96,13 +185,15 @@ impl TunWorker {
         let (packets, from_device) = mpsc::sync_channel(queue_packets);
         let cancelled = Arc::new(AtomicBool::new(false));
         let fault = Arc::new(Mutex::new(None));
+        let authorized = Arc::new(Mutex::new(Permits::default()));
         let worker_cancelled = cancelled.clone();
         let worker_fault = fault.clone();
+        let worker_authorized = authorized.clone();
         let join = thread::Builder::new()
             .name("multiflow-tun".into())
             .spawn(move || {
-                let mut pending_read: Option<Vec<u8>> = None;
-                let mut pending_write: Option<Vec<u8>> = None;
+                let mut pending_read: Option<(u64, Vec<u8>)> = None;
+                let mut pending_write: Option<WriteCommand> = None;
                 while !worker_cancelled.load(Ordering::Acquire) {
                     if pending_write.is_none() {
                         match commands.try_recv() {
@@ -111,10 +202,17 @@ impl TunWorker {
                             Err(TryRecvError::Empty) => {}
                         }
                     }
-                    if let Some(packet) = pending_write.take() {
-                        match device.write_packet(&packet) {
+                    if let Some(command) = pending_write.take() {
+                        // Revocation takes this lock, so no write can complete after it returns.
+                        let allowed = worker_authorized.lock().expect("worker authorization lock");
+                        if allowed.active.get(&command.session_id) != Some(&command.epoch) {
+                            continue;
+                        }
+                        let write = device.write_packet(&command.packet);
+                        drop(allowed);
+                        match write {
                             Ok(()) => {}
-                            Err(error) if retryable(&error) => pending_write = Some(packet),
+                            Err(error) if retryable(&error) => pending_write = Some(command),
                             Err(error) => {
                                 *worker_fault.lock().expect("worker fault lock") =
                                     Some(error.kind());
@@ -130,8 +228,12 @@ impl TunWorker {
                         }
                     }
                     if pending_read.is_none() {
-                        match device.read_packet() {
-                            Ok(packet) => pending_read = Some(packet),
+                        let permits = worker_authorized.lock().expect("worker authorization lock");
+                        let epoch = permits.read_epoch;
+                        let read = device.read_packet();
+                        drop(permits);
+                        match read {
+                            Ok(packet) => pending_read = Some((epoch, packet)),
                             Err(error) if retryable(&error) => {}
                             Err(error) => {
                                 *worker_fault.lock().expect("worker fault lock") =
@@ -154,6 +256,7 @@ impl TunWorker {
             from_device,
             cancelled,
             fault,
+            authorized,
         };
         Ok((worker, channel))
     }
@@ -210,6 +313,7 @@ mod tests {
         written: Vec<Vec<u8>>,
         fail_read: bool,
         block_write_once: bool,
+        block_writes: bool,
     }
     struct MockIo(Arc<Mutex<State>>);
     impl Read for MockIo {
@@ -229,7 +333,7 @@ mod tests {
     impl Write for MockIo {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let mut state = self.0.lock().unwrap();
-            if state.block_write_once {
+            if state.block_writes || state.block_write_once {
                 state.block_write_once = false;
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -335,6 +439,8 @@ mod tests {
             channel,
         )
         .unwrap();
+        let mut bridge = bridge;
+        bridge.authorize_session(SID).unwrap();
         (worker, bridge, state, authorized, sent, cipher)
     }
     fn wait_until(mut check: impl FnMut() -> bool) {
@@ -427,6 +533,52 @@ mod tests {
         wait_until(|| worker.fault().is_some());
         assert!(matches!(bridge.poll_tun_once(), Err(ForwardError::Io(_))));
         assert!(bridge.is_cancelled());
+        worker.stop();
+    }
+
+    #[test]
+    fn revocation_discards_pending_write_even_after_same_id_reauthorization() {
+        let (mut worker, mut bridge, state, _, _, _) = setup(2);
+        state.lock().unwrap().block_writes = true;
+        bridge
+            .enqueue_client_packet(SID, ip(CLIENT, REMOTE))
+            .unwrap();
+        assert!(bridge.drain_to_tun_once().unwrap());
+        thread::sleep(Duration::from_millis(5));
+        bridge.revoke_session(SID);
+        bridge.authorize_session(SID).unwrap();
+        state.lock().unwrap().block_writes = false;
+        thread::sleep(Duration::from_millis(5));
+        assert!(state.lock().unwrap().written.is_empty());
+        bridge
+            .enqueue_client_packet(SID, ip(CLIENT, REMOTE))
+            .unwrap();
+        assert!(bridge.drain_to_tun_once().unwrap());
+        wait_until(|| state.lock().unwrap().written.len() == 1);
+        worker.stop();
+    }
+
+    #[test]
+    fn revocation_discards_stale_return_packets_before_reassignment() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let device = TunDevice::with_io(
+            &TunConfig {
+                name: "mf_stale".into(),
+                mtu: INNER_MTU,
+            },
+            MockIo(state.clone()),
+        )
+        .unwrap();
+        let (mut worker, mut channel) = TunWorker::spawn(device, 2).unwrap();
+        channel.authorize_session(SID).unwrap();
+        state.lock().unwrap().incoming.push_back(ip(REMOTE, CLIENT));
+        thread::sleep(Duration::from_millis(5));
+        channel.revoke_session_with(SID, || state.lock().unwrap().incoming.clear());
+        channel.authorize_session(SID).unwrap();
+        assert_eq!(
+            channel.read_packet().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         worker.stop();
     }
 

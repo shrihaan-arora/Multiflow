@@ -8,6 +8,8 @@ use crate::protocol::{
     FrameHeader, FrameType, HandshakeInit, HEADER_WIRE_SIZE, MAX_TARGET_DATAGRAM_BYTES,
 };
 use crate::r2c_transport::{AddressGrant, OutboundFrame};
+use crate::tun::{TunConfig, TunDevice};
+use crate::tun_worker::{ChannelTun, TunWorker};
 use crate::{
     current_process_resource_usage, decode_hex, encode_hex, RelayConfig, RelayServer,
     SHUTDOWN_REQUESTED,
@@ -20,6 +22,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_LAB_ASSIGNMENTS: usize = 64;
@@ -67,6 +70,8 @@ impl LabAssignment {
 #[serde(deny_unknown_fields)]
 pub(crate) struct LabConfig {
     assignments: Vec<LabAssignment>,
+    #[serde(default)]
+    mock_tun_worker: bool,
     #[serde(default = "default_queue_packets")]
     max_queue_packets: usize,
     #[serde(default = "default_queue_bytes")]
@@ -150,6 +155,24 @@ struct EchoTun {
     max_bytes: usize,
 }
 
+fn echo_packet(packet: &[u8]) -> io::Result<Vec<u8>> {
+    let mut echoed = packet.to_vec();
+    match echoed[0] >> 4 {
+        4 => {
+            let source = echoed[12..16].to_vec();
+            echoed.copy_within(16..20, 12);
+            echoed[16..20].copy_from_slice(&source);
+        }
+        6 => {
+            let source = echoed[8..24].to_vec();
+            echoed.copy_within(24..40, 8);
+            echoed[24..40].copy_from_slice(&source);
+        }
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    }
+    Ok(echoed)
+}
+
 impl PacketTun for EchoTun {
     fn read_packet(&mut self) -> io::Result<Vec<u8>> {
         let packet = self.incoming.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
@@ -161,23 +184,103 @@ impl PacketTun for EchoTun {
         if self.incoming.len() >= self.max_packets || self.bytes + packet.len() > self.max_bytes {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let mut echoed = packet.to_vec();
-        match echoed[0] >> 4 {
-            4 => {
-                let source = echoed[12..16].to_vec();
-                echoed.copy_within(16..20, 12);
-                echoed[16..20].copy_from_slice(&source);
-            }
-            6 => {
-                let source = echoed[8..24].to_vec();
-                echoed.copy_within(24..40, 8);
-                echoed[24..40].copy_from_slice(&source);
-            }
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        }
+        let echoed = echo_packet(packet)?;
         self.bytes += echoed.len();
         self.incoming.push_back(echoed);
         Ok(())
+    }
+}
+
+struct MockWorkerState {
+    packets: VecDeque<Vec<u8>>,
+    bytes: usize,
+    max_packets: usize,
+    max_bytes: usize,
+}
+
+struct MockWorkerIo(Arc<Mutex<MockWorkerState>>);
+
+impl io::Read for MockWorkerIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut state = self.0.lock().expect("mock worker lock");
+        let packet = state.packets.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
+        state.bytes -= packet.len();
+        buf[..packet.len()].copy_from_slice(&packet);
+        Ok(packet.len())
+    }
+}
+
+impl io::Write for MockWorkerIo {
+    fn write(&mut self, packet: &[u8]) -> io::Result<usize> {
+        let mut state = self.0.lock().expect("mock worker lock");
+        if state.packets.len() >= state.max_packets
+            || state.bytes.saturating_add(packet.len()) > state.max_bytes
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let echoed = echo_packet(packet)?;
+        state.bytes += echoed.len();
+        state.packets.push_back(echoed);
+        Ok(packet.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+enum LabTun {
+    Echo(EchoTun),
+    Worker {
+        channel: ChannelTun,
+        state: Arc<Mutex<MockWorkerState>>,
+    },
+}
+
+impl PacketTun for LabTun {
+    fn read_packet(&mut self) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Echo(tun) => tun.read_packet(),
+            Self::Worker { channel, .. } => channel.read_packet(),
+        }
+    }
+
+    fn write_packet(&mut self, packet: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Echo(tun) => tun.write_packet(packet),
+            Self::Worker { channel, .. } => channel.write_packet(packet),
+        }
+    }
+
+    fn write_packet_for_session(&mut self, session_id: u64, packet: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Echo(tun) => tun.write_packet_for_session(session_id, packet),
+            Self::Worker { channel, .. } => channel.write_packet_for_session(session_id, packet),
+        }
+    }
+
+    fn authorize_session(&mut self, session_id: u64) -> io::Result<()> {
+        if let Self::Worker { channel, .. } = self {
+            channel.authorize_session(session_id)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn revoke_session(&mut self, session_id: u64) {
+        if let Self::Worker { channel, state } = self {
+            channel.revoke_session_with(session_id, || {
+                let mut state = state.lock().expect("mock worker lock");
+                state.packets.clear();
+                state.bytes = 0;
+            });
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Self::Worker { channel, .. } = self {
+            channel.cancel();
+        }
     }
 }
 
@@ -245,7 +348,8 @@ impl PacketTransport for LabTransport {
 pub(crate) struct LocalhostLab {
     server: Rc<RefCell<RelayServer>>,
     socket: Rc<UdpSocket>,
-    bridge: PacketForwarder<LabTransport, EchoTun>,
+    bridge: PacketForwarder<LabTransport, LabTun>,
+    worker: Option<TunWorker>,
     assignments: Vec<LabAssignment>,
     grants: Rc<RefCell<HashMap<u64, AddressGrant>>>,
     dropped_packets: u64,
@@ -284,6 +388,34 @@ impl LocalhostLab {
             max_queue_packets: lab_config.max_queue_packets,
             max_queue_bytes: lab_config.max_queue_bytes,
         };
+        let (worker, tun) = if lab_config.mock_tun_worker {
+            let state = Arc::new(Mutex::new(MockWorkerState {
+                packets: VecDeque::new(),
+                bytes: 0,
+                max_packets: lab_config.max_queue_packets,
+                max_bytes: lab_config.max_queue_bytes,
+            }));
+            let device = TunDevice::with_io(
+                &TunConfig {
+                    name: "mf_lab".into(),
+                    mtu: 1280,
+                },
+                MockWorkerIo(state.clone()),
+            )?;
+            let (worker, channel) = TunWorker::spawn(device, lab_config.max_queue_packets)
+                .map_err(|error| error.to_string())?;
+            (Some(worker), LabTun::Worker { channel, state })
+        } else {
+            (
+                None,
+                LabTun::Echo(EchoTun {
+                    incoming: VecDeque::new(),
+                    bytes: 0,
+                    max_packets: lab_config.max_queue_packets,
+                    max_bytes: lab_config.max_queue_bytes,
+                }),
+            )
+        };
         let bridge = PacketForwarder::new(
             limits,
             LabTransport {
@@ -291,18 +423,14 @@ impl LocalhostLab {
                 socket: socket.clone(),
                 grants: grants.clone(),
             },
-            EchoTun {
-                incoming: VecDeque::new(),
-                bytes: 0,
-                max_packets: lab_config.max_queue_packets,
-                max_bytes: lab_config.max_queue_bytes,
-            },
+            tun,
         )
         .map_err(|error| error.to_string())?;
         Ok(Self {
             server,
             socket,
             bridge,
+            worker,
             assignments,
             grants,
             dropped_packets: 0,
@@ -442,7 +570,12 @@ impl LocalhostLab {
                                         header.session_id,
                                         assignment.grant().expect("validated grant"),
                                     );
-                                } else {
+                                    accepted =
+                                        self.bridge.authorize_session(header.session_id).is_ok();
+                                }
+                                if !accepted {
+                                    self.bridge.revoke_session(header.session_id);
+                                    self.grants.borrow_mut().remove(&header.session_id);
                                     self.server.borrow_mut().sessions.remove(&header.session_id);
                                 }
                             }
@@ -475,11 +608,18 @@ impl LocalhostLab {
             .borrow_mut()
             .maintenance_tick_with_sink(now, &mut |id, packet| completed.push((id, packet)));
         self.accept_packets(completed);
-        {
+        let revoked: Vec<u64> = {
             let server = self.server.borrow();
             self.grants
-                .borrow_mut()
-                .retain(|id, _| server.is_ip_forwarding_authorized(*id));
+                .borrow()
+                .keys()
+                .copied()
+                .filter(|id| !server.is_ip_forwarding_authorized(*id))
+                .collect()
+        };
+        for id in revoked {
+            self.bridge.revoke_session(id);
+            self.grants.borrow_mut().remove(&id);
         }
         self.retry_due(now);
     }
@@ -504,6 +644,9 @@ impl LocalhostLab {
 
     fn cancel(&mut self) {
         self.bridge.cancel();
+        if let Some(worker) = &mut self.worker {
+            worker.stop();
+        }
         self.grants.borrow_mut().clear();
         for session in self.server.borrow_mut().sessions.values_mut() {
             session.r2c_transport.clear();
@@ -592,6 +735,7 @@ mod tests {
             ip_forwarding_authorization: ForwardingAuthPolicy::VerifiedCredentialOnly,
             localhost_packet_lab: Some(LabConfig {
                 assignments,
+                mock_tun_worker: false,
                 max_queue_packets: MAX_LAB_QUEUE_PACKETS,
                 max_queue_bytes: MAX_LAB_QUEUE_BYTES,
             }),
@@ -796,6 +940,133 @@ mod tests {
             assert_eq!(echoed, expected);
             ack_data(&mut lab, &socket, FIRST, &header, client_seq + 1);
         }
+    }
+
+    #[test]
+    fn loopback_udp_mock_channel_tun_round_trip_and_revocation() {
+        let mut cfg = config(vec![assignment(FIRST, FIRST_V4, None)]);
+        cfg.localhost_packet_lab.as_mut().unwrap().mock_tun_worker = true;
+        let mut lab = LocalhostLab::new(cfg, signing_key(), Some(psk())).unwrap();
+        let socket = client();
+        handshake(&mut lab, &socket, FIRST, Some(&psk()), None, None);
+        for (index, packet) in [ipv4(FIRST_V4, REMOTE_V4), ipv6(FIRST_V6, REMOTE_V6)]
+            .iter()
+            .enumerate()
+        {
+            let seq = index as u64 * 2 + 1;
+            let wire = client_wire(
+                &lab,
+                FIRST,
+                FrameType::Data,
+                packet,
+                seq,
+                index as u64 + 1,
+                index as u32 + 1,
+            );
+            socket.send_to(&wire, lab.local_addr()).unwrap();
+            lab.pump_once();
+            assert_eq!(recv(&socket).0.frame_type, FrameType::Ack);
+            let mut response = None;
+            for _ in 0..20 {
+                lab.pump_once();
+                let mut bytes = [0u8; 1600];
+                if let Ok((len, _)) = socket.recv_from(&mut bytes) {
+                    response = Some(bytes[..len].to_vec());
+                    break;
+                }
+            }
+            let response = response.expect("mock worker did not return IP packet");
+            let header = FrameHeader::parse(&response).unwrap();
+            assert_eq!(header.frame_type, FrameType::Data);
+            assert_eq!(header.session_id, FIRST);
+            let plaintext = lab.server.borrow().sessions[&FIRST]
+                .r2c
+                .open_frame(&response)
+                .unwrap()
+                .1;
+            assert_eq!(plaintext[0] >> 4, packet[0] >> 4);
+            match plaintext[0] >> 4 {
+                4 => assert_eq!(plaintext[16..20], FIRST_V4),
+                6 => assert_eq!(plaintext[24..40], FIRST_V6),
+                _ => unreachable!(),
+            }
+            ack_data(&mut lab, &socket, FIRST, &header, seq + 1);
+        }
+        let close = client_wire(
+            &lab,
+            FIRST,
+            FrameType::Control,
+            &[0, 1, 0, 0, 0, 0, 0, 0],
+            5,
+            0,
+            0,
+        );
+        socket.send_to(&close, lab.local_addr()).unwrap();
+        lab.pump_once();
+        assert_eq!(recv(&socket).0.frame_type, FrameType::Ack);
+        assert!(!lab.grants.borrow().contains_key(&FIRST));
+        assert_eq!(lab.bridge.queued_packets(), 0);
+        lab.cancel();
+        assert!(lab.bridge.is_cancelled());
+    }
+
+    #[test]
+    fn loopback_udp_mock_worker_rejects_wrong_psk_spoof_replay_and_tamper() {
+        let mut cfg = config(vec![assignment(FIRST, FIRST_V4, None)]);
+        cfg.localhost_packet_lab.as_mut().unwrap().mock_tun_worker = true;
+        let mut lab = LocalhostLab::new(cfg, signing_key(), Some(psk())).unwrap();
+        let socket = client();
+        let bad = handshake_wire(FIRST, Some(&[0x22; 32]), None);
+        socket.send_to(&bad, lab.local_addr()).unwrap();
+        lab.pump_once();
+        assert_ne!(recv(&socket).1[HEADER_WIRE_SIZE + 8], 1);
+        assert!(!lab.grants.borrow().contains_key(&FIRST));
+        handshake(
+            &mut lab,
+            &socket,
+            FIRST,
+            Some(&psk()),
+            None,
+            Some([0x88; 16]),
+        );
+
+        let spoof = client_wire(
+            &lab,
+            FIRST,
+            FrameType::Data,
+            &ipv4(SECOND_V4, REMOTE_V4),
+            1,
+            1,
+            1,
+        );
+        socket.send_to(&spoof, lab.local_addr()).unwrap();
+        lab.pump_once();
+        assert_eq!(recv(&socket).0.frame_type, FrameType::Ack);
+        socket.send_to(&spoof, lab.local_addr()).unwrap();
+        lab.pump_once();
+        assert!(socket.recv_from(&mut [0u8; 1600]).is_err());
+
+        let mut tampered = client_wire(
+            &lab,
+            FIRST,
+            FrameType::Data,
+            &ipv4(FIRST_V4, REMOTE_V4),
+            2,
+            2,
+            2,
+        );
+        *tampered.last_mut().unwrap() ^= 1;
+        socket.send_to(&tampered, lab.local_addr()).unwrap();
+        lab.pump_once();
+        assert!(socket.recv_from(&mut [0u8; 1600]).is_err());
+        assert_eq!(lab.bridge.queued_packets(), 0);
+        assert_eq!(
+            lab.server.borrow().sessions[&FIRST]
+                .r2c_transport
+                .pending_count(),
+            0
+        );
+        lab.cancel();
     }
 
     #[test]

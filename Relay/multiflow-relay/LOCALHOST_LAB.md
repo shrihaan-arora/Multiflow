@@ -2,6 +2,8 @@
 
 `localhost_packet_lab` runs the normal v2 UDP handshake, authenticated DATA parser, replay window, bounded `PacketForwarder`, R2C encoder, and ACK tracker against an **in-memory IP echo device**. It never opens Linux TUN or changes routes, DNS, NAT, or the firewall. The ordinary `serve` path is unchanged when this JSON field is absent.
 
+Sprint 8 adds optional `"mock_tun_worker": true` inside `localhost_packet_lab`. This runs the same UDP and session pipeline through the bounded, cancellable `ChannelTun` worker using a mock echo device. The field defaults to `false`; neither setting opens a real TUN. Worker permits are installed only after an authenticated address grant and removed on close or expiry.
+
 ## Configuration
 
 Use `keygen` to create owner-only key files, then add this object to the relay JSON. The example is for one PSK-backed client whose Swift `TransportClient` chooses a random session ID:
@@ -42,13 +44,12 @@ python3 scripts/verify_localhost_lab.py target/debug/multiflow-relay
 
 ## macOS integration boundary
 
-At Antigravity commit `adeaba0`, `LinuxRelayInteropTests.swift` exercises a real Swift↔Rust **C2R benchmark** handshake and DATA path. It does not send one raw IP packet per DATA message or receive R2C DATA. `TransportClient` selects a random session ID, which the single-assignment lab mode now accepts. `FrameCodec.swift` already represents the same v2 40-byte header, 36-byte ACK payload, AEAD nonce, and fragment fields; no wire change is needed.
+At the read-only macOS worktree commit `d073478`, `MultiflowPacketTransportAdapter` has inbound R2C DATA validation, replay/reassembly, address ownership, and an authenticated ACK sender. `TransportClient` exposes an inbound datagram callback and ACK method. The existing `LinuxRelayInteropTests.swift` still sends benchmark payloads and does not prove raw-IP round trips through the adapter. The Rust Sprint 8 test proves real UDP ↔ mock `ChannelTun` with Rust client frames only; no new Swift ↔ Rust run was performed.
 
-A genuine Swift↔Rust IP round trip still needs the macOS adapter to:
+A genuine Swift↔Rust IP round trip still needs the macOS team to:
 
 1. Send exactly one validated 1280-byte-or-smaller raw IPv4/IPv6 packet per DATA message, using its assigned inner source address. `sendPayload` currently accepts arbitrary benchmark bytes and may split a large call into multiple messages.
-2. Route authenticated R2C DATA from `InterfacePinnedUDPPath` to a replay window, ordered reassembly, IP validation, and `TunnelPacketTransport.receivePacket` / `packetFlow`. The current UDP receive loop dispatches only handshake ACK and ACK frames.
-3. Send an encrypted 36-byte ACK for each accepted R2C DATA frame, with `ACK.header.stream_sequence` equal to the acknowledged R2C packet sequence and the payload's packet/stream/path fields matching that frame. Do not ACK ACKs. Use a fresh C2R packet sequence from the same directional counter used for other encrypted client frames.
-4. Provision inner addresses and path consent from a trusted configuration or an agreed authenticated control exchange. Multi-client production use needs identity-bound ownership. The lab's static/dynamic test assignments are not a production address allocator.
+2. Exercise the new live inbound datagram callback, adapter replay/reassembly and `packetFlow` delivery against the Rust localhost mock-worker mode, including authenticated ACKs and reconnects.
+3. Provision matching inner addresses and path consent from trusted configuration for the experiment. Production multi-client use needs identity-bound ownership and an agreed authenticated assignment method; the lab's test grants are not a production allocator.
 
-The existing Swift interop test cannot prove R2C or IP packet delivery until those client changes exist. Keep the macOS packet bridge disabled and use this lab only on loopback. Production Linux TUN still requires a cancellable device worker, system address/route policy, endpoint/path health and metered consent, an ACK/send outcome policy, and physical failover tests. NAT and public egress remain out of scope here.
+The existing Swift interop test cannot prove R2C or IP packet delivery until it drives the packet adapter. Keep this lab on loopback. Production Linux TUN still requires a session-backed live serve adapter, authenticated address assignment, system address/route policy, endpoint/path health and metered consent, and physical failover tests. NAT and public egress remain out of scope here.

@@ -142,6 +142,14 @@ pub(crate) trait PacketTransport {
 pub(crate) trait PacketTun {
     fn read_packet(&mut self) -> io::Result<Vec<u8>>;
     fn write_packet(&mut self, packet: &[u8]) -> io::Result<()>;
+    fn write_packet_for_session(&mut self, _session_id: u64, packet: &[u8]) -> io::Result<()> {
+        self.write_packet(packet)
+    }
+    fn revoke_session(&mut self, _session_id: u64) {}
+    fn authorize_session(&mut self, _session_id: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn cancel(&mut self) {}
 }
 
 impl<I: Read + Write> PacketTun for TunDevice<I> {
@@ -197,9 +205,35 @@ impl<T: PacketTransport, U: PacketTun> PacketForwarder<T, U> {
 
     pub fn cancel(&mut self) {
         self.cancelled = true;
+        self.tun.cancel();
         self.to_tun.clear();
         self.to_client.clear();
         self.queued_bytes = 0;
+    }
+
+    /// Remove both directions before releasing a session's address grant.
+    pub fn revoke_session(&mut self, session_id: u64) {
+        self.tun.revoke_session(session_id);
+        self.to_tun.retain(|packet| packet.session_id != session_id);
+        self.to_client
+            .retain(|packet| packet.session_id != session_id);
+        self.queued_bytes = self
+            .to_tun
+            .iter()
+            .chain(&self.to_client)
+            .map(|packet| packet.bytes.len())
+            .sum();
+    }
+
+    pub fn authorize_session(&mut self, session_id: u64) -> Result<(), ForwardError> {
+        self.ensure_active()?;
+        if !self.transport.is_authenticated_session(session_id) {
+            return Err(ForwardError::UnauthenticatedSession);
+        }
+        self.tun
+            .authorize_session(session_id)
+            .map_err(ForwardError::Io)?;
+        Ok(())
     }
 
     fn ensure_active(&self) -> Result<(), ForwardError> {
@@ -297,7 +331,10 @@ impl<T: PacketTransport, U: PacketTun> PacketForwarder<T, U> {
         {
             return Err(ForwardError::SourceNotAllowed);
         }
-        match self.tun.write_packet(&packet.bytes) {
+        match self
+            .tun
+            .write_packet_for_session(packet.session_id, &packet.bytes)
+        {
             Ok(()) => Ok(true),
             Err(error) if is_retryable(&error) => {
                 self.queued_bytes += packet.bytes.len();
@@ -628,6 +665,19 @@ mod tests {
             forwarder.drain_to_tun_once(),
             Err(ForwardError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn revocation_drains_only_its_session_packets() {
+        let mut forwarder = bridge();
+        forwarder.enqueue_client_packet(SESSION, ipv4(20)).unwrap();
+        forwarder.tun.incoming.push_back(ipv4(20));
+        forwarder.poll_tun_once().unwrap();
+        assert_eq!(forwarder.queued_packets(), 2);
+        forwarder.revoke_session(SESSION);
+        assert_eq!(forwarder.queued_packets(), 0);
+        assert_eq!(forwarder.queued_bytes(), 0);
+        assert!(!forwarder.is_cancelled());
     }
 
     #[test]
