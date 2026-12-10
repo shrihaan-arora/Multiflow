@@ -186,11 +186,26 @@ public struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
+                        Text("Configuration: \(appState.tunnelStatusManager.configurationSummary)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+
+                        if appState.tunnelStatusManager.refreshFailureCount > 0 {
+                            Text("Failures: \(appState.tunnelStatusManager.refreshFailureCount) • Retries: \(appState.tunnelStatusManager.retryCount)")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+
                         HStack {
                             Button("Refresh Tunnel Status") {
                                 Task { await appState.tunnelStatusManager.refreshStatus() }
                             }
                             .disabled(appState.tunnelStatusManager.isRefreshing)
+
+                            Button("Disconnect Tunnel") {
+                                appState.tunnelStatusManager.safeDisconnect()
+                            }
+                            .disabled(!appState.tunnelStatusManager.isTunnelActive)
 
                             Spacer()
                         }

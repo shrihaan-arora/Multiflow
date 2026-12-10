@@ -86,7 +86,21 @@ public final class TunnelStatusManager {
 
     public private(set) var status: TunnelLifecycleStatus = .unknown
     public private(set) var statusDetail: String = "Foundation target ready (routing disabled)"
+    public private(set) var configurationSummary: String = "Standby (OS routing disabled)"
     public private(set) var isRefreshing: Bool = false
+    public private(set) var lastRefreshError: String?
+    public private(set) var refreshFailureCount: Int = 0
+    public private(set) var retryCount: Int = 0
+    public private(set) var lastCheckedAt: Date?
+
+    public var isTunnelActive: Bool {
+        switch status {
+        case .connected, .connecting, .reasserting:
+            return true
+        case .unknown, .notConfigured, .disconnected, .disconnecting, .provisioningBlocked:
+            return false
+        }
+    }
 
     private let loadConfigurations: ConfigurationLoader
     private var activeHandle: (any TunnelConfigurationHandling)?
@@ -108,7 +122,13 @@ public final class TunnelStatusManager {
     public func refreshStatus() async {
         guard !isRefreshing else { return }
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            isRefreshing = false
+            lastCheckedAt = Date()
+        }
+        if lastRefreshError != nil {
+            retryCount += 1
+        }
 
         do {
             let handles = try await loadConfigurations()
@@ -121,21 +141,39 @@ public final class TunnelStatusManager {
                     self?.applyNEVPNStatus(newStatus)
                 }
                 applyNEVPNStatus(matching.connectionStatus)
+                lastRefreshError = nil
+                configurationSummary = "Profile loaded (\(matching.localizedDescription ?? "Multiflow"))"
                 statusDetail = "VPN configuration loaded (\(matching.localizedDescription ?? "Multiflow"))"
             } else {
                 clearActiveHandle()
                 status = .notConfigured
+                lastRefreshError = nil
+                configurationSummary = "Not installed (standby; routing disabled)"
                 statusDetail = "No VPN profile installed yet (foundation mode; routing disabled)"
             }
         } catch {
             clearActiveHandle()
             status = .provisioningBlocked(error.localizedDescription)
+            lastRefreshError = error.localizedDescription
+            refreshFailureCount += 1
+            configurationSummary = "Provisioning blocked (standby; routing disabled)"
             statusDetail = "NetworkExtension unavailable under current signing: \(error.localizedDescription)"
         }
     }
 
     public func stopIfActive() {
-        activeHandle?.stopTunnel()
+        safeDisconnect()
+    }
+
+    public func safeDisconnect() {
+        guard let activeHandle else { return }
+        activeHandle.stopTunnel()
+        statusDetail = "Disconnect requested safely"
+    }
+
+    /// Privacy-preserving diagnostic summary excluding secrets, keys, and endpoint IPs.
+    public func diagnosticSummary() -> String {
+        "status=\(status.label), config=\(configurationSummary), failures=\(refreshFailureCount), retries=\(retryCount)"
     }
 
     private func clearActiveHandle() {

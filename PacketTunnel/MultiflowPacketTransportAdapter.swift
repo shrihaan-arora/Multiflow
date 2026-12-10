@@ -118,15 +118,19 @@ public enum PacketTransportAdapterError: Error, LocalizedError, Equatable, Senda
 /// Privacy-safe counters for `MultiflowPacketTransportAdapter`.
 public struct PacketTransportAdapterMetrics: Sendable, Equatable {
     public var outboundSent: UInt64 = 0
+    public var outboundSendFailures: UInt64 = 0
     public var outboundRejectedBoundary: UInt64 = 0
+    public var outboundRejectedAddress: UInt64 = 0
     public var inboundDatagramsAccepted: UInt64 = 0
     public var inboundAuthFailures: UInt64 = 0
     public var inboundReplayRejected: UInt64 = 0
     public var inboundDuplicatesDropped: UInt64 = 0
     public var inboundValidationRejected: UInt64 = 0
+    public var inboundRejectedAddress: UInt64 = 0
     public var inboundDelivered: UInt64 = 0
     public var inboundAcksSent: UInt64 = 0
     public var inboundAckFailures: UInt64 = 0
+    public var reconnectCount: UInt64 = 0
 
     public init() {}
 }
@@ -165,6 +169,8 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
     private var receiveWaiters: [UUID: CheckedContinuation<Data, Error>] = [:]
     private var isClosed: Bool = false
     private var sessionEstablished: Bool = false
+    private let addressStore = TunnelAddressStateStore()
+    private var requireInnerAddressOwnership: Bool
     private var metrics = PacketTransportAdapterMetrics()
 
     public init(
@@ -173,7 +179,8 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         consentPolicy: TransportPathConsentPolicy = TransportPathConsentPolicy(),
         maxPacketBytes: Int = PacketValidator.defaultMaxPacketBytes,
         r2cSessionId: UInt64? = nil,
-        r2cCipher: FrameCipherContext? = nil
+        r2cCipher: FrameCipherContext? = nil,
+        requireInnerAddressOwnership: Bool = false
     ) {
         self.sender = sender
         self.ackSender = ackSender
@@ -183,12 +190,14 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         self.validator = PacketValidator(maxPacketBytes: self.maxPacketBytes)
         self.r2cSessionId = r2cSessionId
         self.r2cCipher = r2cCipher
+        self.requireInnerAddressOwnership = requireInnerAddressOwnership
     }
 
     public init(
         transportClient: TransportClient,
         consentPolicy: TransportPathConsentPolicy = TransportPathConsentPolicy(),
-        maxPacketBytes: Int = PacketValidator.defaultMaxPacketBytes
+        maxPacketBytes: Int = PacketValidator.defaultMaxPacketBytes,
+        requireInnerAddressOwnership: Bool = false
     ) {
         self.sender = TransportClientSender(client: transportClient)
         self.ackSender = TransportClientAckSender(client: transportClient)
@@ -198,6 +207,7 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         self.validator = PacketValidator(maxPacketBytes: self.maxPacketBytes)
         self.r2cSessionId = nil
         self.r2cCipher = nil
+        self.requireInnerAddressOwnership = requireInnerAddressOwnership
     }
 
     /// Binds live R2C datagram callbacks and session security context from `TransportClient`.
@@ -213,9 +223,16 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
 
     public func updateConsentPolicy(_ policy: TransportPathConsentPolicy) {
         consentPolicy = policy
+        if !policy.hasAnyConsentedPath {
+            sessionEstablished = false
+            addressStore.clear()
+        }
     }
 
     public func configureInboundSecurity(sessionId: UInt64, cipher: FrameCipherContext) {
+        if let existing = addressStore.activeAssignment(), existing.sessionId != sessionId {
+            addressStore.clear()
+        }
         r2cSessionId = sessionId
         r2cCipher = cipher
         highestContiguousStreamSequence = 0
@@ -228,10 +245,47 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         )
     }
 
+    /// Binds validated per-session inner IPv4/IPv6 addresses to the active session.
+    public func assignInnerAddresses(
+        _ assignment: InnerAddressAssignment,
+        enforceOwnership: Bool = true
+    ) throws {
+        try addressStore.assign(assignment, activeSessionId: r2cSessionId)
+        requireInnerAddressOwnership = enforceOwnership
+    }
+
+    public func activeInnerAddresses() -> InnerAddressAssignment? {
+        addressStore.activeAssignment(forSessionId: r2cSessionId)
+    }
+
+    public func clearInnerAddresses() {
+        addressStore.clear()
+    }
+
+    /// Revokes a session, clearing its security context, replay state, and inner address ownership.
+    public func revokeSession(_ sessionId: UInt64) {
+        addressStore.revoke(sessionId: sessionId)
+        if r2cSessionId == sessionId {
+            sessionEstablished = false
+            r2cSessionId = nil
+            r2cCipher = nil
+            highestContiguousStreamSequence = 0
+            replayWindow = ReplayWindow(windowSizeBits: 2048)
+            reassemblyBuffer = ReassemblyBuffer(
+                maxWindowFrames: 256,
+                maxBufferedBytes: 512 * 1024,
+                reorderTimeoutMilliseconds: 120.0,
+                maxFragmentAssemblyCount: 128
+            )
+        }
+    }
+
     public func resetForReconnect() {
+        metrics.reconnectCount &+= 1
         sessionEstablished = false
         r2cSessionId = nil
         r2cCipher = nil
+        addressStore.clear()
         highestContiguousStreamSequence = 0
         replayWindow = ReplayWindow(windowSizeBits: 2048)
         reassemblyBuffer = ReassemblyBuffer(
@@ -250,14 +304,7 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         if let maxDelivered = outcome.deliveredSequences.max() {
             highestContiguousStreamSequence = max(highestContiguousStreamSequence, maxDelivered)
         }
-        for message in outcome.emittedMessages {
-            do {
-                let validated = try validator.validate(message)
-                deliverInboundPacket(validated.rawData)
-            } catch {
-                metrics.inboundValidationRejected &+= 1
-            }
-        }
+        emitValidatedInboundMessages(outcome.emittedMessages, sessionId: r2cSessionId)
     }
 
     public func sendPacket(_ packet: ValidatedIPPacket) async throws {
@@ -292,13 +339,36 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
             }
         }
 
-        if !sessionEstablished {
-            try await sender.ensureActiveSession()
-            sessionEstablished = true
-            await attachLiveSession()
+        if let assignment = addressStore.activeAssignment(forSessionId: r2cSessionId) {
+            do {
+                try assignment.validateOutboundSource(of: packet)
+            } catch {
+                metrics.outboundRejectedAddress &+= 1
+                throw error
+            }
+        } else if requireInnerAddressOwnership {
+            metrics.outboundRejectedAddress &+= 1
+            throw TunnelAddressConfigError.noActiveAddressAssignment
         }
-        try await sender.sendSingleMessage(packet.rawData)
-        metrics.outboundSent &+= 1
+
+        if !sessionEstablished {
+            do {
+                try await sender.ensureActiveSession()
+                sessionEstablished = true
+                await attachLiveSession()
+            } catch {
+                metrics.outboundSendFailures &+= 1
+                throw error
+            }
+        }
+        do {
+            try await sender.sendSingleMessage(packet.rawData)
+            metrics.outboundSent &+= 1
+        } catch {
+            metrics.outboundSendFailures &+= 1
+            sessionEstablished = false
+            throw error
+        }
     }
 
     /// Verifies AEAD, session binding, 2048-packet replay window, ordered reassembly, and IP packet
@@ -363,14 +433,7 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
             }
         }
 
-        for message in outcome.emittedMessages {
-            do {
-                let validated = try validator.validate(message)
-                deliverInboundPacket(validated.rawData)
-            } catch {
-                metrics.inboundValidationRejected &+= 1
-            }
-        }
+        emitValidatedInboundMessages(outcome.emittedMessages, sessionId: expectedSessionId)
     }
 
     public func receivePacket() async throws -> Data {
@@ -406,6 +469,9 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
         guard !isClosed else { return }
         isClosed = true
         sessionEstablished = false
+        addressStore.clear()
+        r2cSessionId = nil
+        r2cCipher = nil
         inboundQueue.close()
 
         let waiters = receiveWaiters.values
@@ -423,6 +489,28 @@ public actor MultiflowPacketTransportAdapter: TunnelPacketTransport {
 
     public func metricsSnapshot() -> PacketTransportAdapterMetrics {
         metrics
+    }
+
+    private func emitValidatedInboundMessages(_ messages: [Data], sessionId: UInt64?) {
+        for message in messages {
+            do {
+                let validated = try validator.validate(message)
+                if let sessionId, let assignment = addressStore.activeAssignment(forSessionId: sessionId) {
+                    do {
+                        try assignment.validateInboundDestination(of: validated)
+                    } catch {
+                        metrics.inboundRejectedAddress &+= 1
+                        continue
+                    }
+                } else if requireInnerAddressOwnership {
+                    metrics.inboundRejectedAddress &+= 1
+                    continue
+                }
+                deliverInboundPacket(validated.rawData)
+            } catch {
+                metrics.inboundValidationRejected &+= 1
+            }
+        }
     }
 
     private func deliverInboundPacket(_ data: Data) {

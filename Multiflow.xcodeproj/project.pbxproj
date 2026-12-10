@@ -47,6 +47,11 @@
 		A10000010000000000000026 /* MultiflowTransport in Frameworks */ = {isa = PBXBuildFile; productRef = A10000080000000000000004 /* MultiflowTransport */; };
 		A10000010000000000000027 /* MultiflowTransport in Frameworks */ = {isa = PBXBuildFile; productRef = A10000080000000000000005 /* MultiflowTransport */; };
 		A10000010000000000000028 /* LocalhostRelayPacketIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000023 /* LocalhostRelayPacketIntegrationTests.swift */; };
+		A10000010000000000000029 /* TunnelAddressConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000024 /* TunnelAddressConfig.swift */; };
+		A1000001000000000000002A /* TunnelAddressConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000024 /* TunnelAddressConfig.swift */; };
+		A1000001000000000000002B /* TunnelNetworkSettingsBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000025 /* TunnelNetworkSettingsBuilder.swift */; };
+		A1000001000000000000002C /* TunnelNetworkSettingsBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000025 /* TunnelNetworkSettingsBuilder.swift */; };
+		A1000001000000000000002D /* TunnelNetworkSettingsAndAddressTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000026 /* TunnelNetworkSettingsAndAddressTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -116,6 +121,9 @@
 		A10000020000000000000021 /* MultiflowPacketTransportAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiflowPacketTransportAdapter.swift; sourceTree = "<group>"; };
 		A10000020000000000000022 /* PacketTransportAdapterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTransportAdapterTests.swift; sourceTree = "<group>"; };
 		A10000020000000000000023 /* LocalhostRelayPacketIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalhostRelayPacketIntegrationTests.swift; sourceTree = "<group>"; };
+		A10000020000000000000024 /* TunnelAddressConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelAddressConfig.swift; sourceTree = "<group>"; };
+		A10000020000000000000025 /* TunnelNetworkSettingsBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelNetworkSettingsBuilder.swift; sourceTree = "<group>"; };
+		A10000020000000000000026 /* TunnelNetworkSettingsAndAddressTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelNetworkSettingsAndAddressTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -260,6 +268,8 @@
 				A1000002000000000000001E /* PacketFlowBridge.swift */,
 				A1000002000000000000001F /* PacketTunnelLifecycleCoordinator.swift */,
 				A10000020000000000000021 /* MultiflowPacketTransportAdapter.swift */,
+				A10000020000000000000024 /* TunnelAddressConfig.swift */,
+				A10000020000000000000025 /* TunnelNetworkSettingsBuilder.swift */,
 				A10000020000000000000015 /* Info.plist */,
 				A10000020000000000000018 /* MultiflowPacketTunnel.entitlements */,
 				A10000020000000000000016 /* NetworkExtension.framework */,
@@ -274,6 +284,7 @@
 				A10000020000000000000020 /* PacketTunnelTests.swift */,
 				A10000020000000000000022 /* PacketTransportAdapterTests.swift */,
 				A10000020000000000000023 /* LocalhostRelayPacketIntegrationTests.swift */,
+				A10000020000000000000026 /* TunnelNetworkSettingsAndAddressTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -412,6 +423,8 @@
 				A1000001000000000000001B /* PacketFlowBridge.swift in Sources */,
 				A1000001000000000000001C /* PacketTunnelLifecycleCoordinator.swift in Sources */,
 				A10000010000000000000022 /* MultiflowPacketTransportAdapter.swift in Sources */,
+				A10000010000000000000029 /* TunnelAddressConfig.swift in Sources */,
+				A1000001000000000000002B /* TunnelNetworkSettingsBuilder.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -428,6 +441,9 @@
 				A10000010000000000000023 /* MultiflowPacketTransportAdapter.swift in Sources */,
 				A10000010000000000000024 /* PacketTransportAdapterTests.swift in Sources */,
 				A10000010000000000000028 /* LocalhostRelayPacketIntegrationTests.swift in Sources */,
+				A1000001000000000000002A /* TunnelAddressConfig.swift in Sources */,
+				A1000001000000000000002C /* TunnelNetworkSettingsBuilder.swift in Sources */,
+				A1000001000000000000002D /* TunnelNetworkSettingsAndAddressTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
