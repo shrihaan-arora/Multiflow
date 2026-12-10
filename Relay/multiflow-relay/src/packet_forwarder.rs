@@ -357,6 +357,10 @@ impl<T: PacketTransport, U: PacketTun> PacketForwarder<T, U> {
         if !self.transport.is_authenticated_session(packet.session_id) {
             return Err(ForwardError::UnauthenticatedSession);
         }
+        // Ownership may have changed after a TUN read but before UDP delivery.
+        if self.transport.session_for_packet(&packet.bytes) != Some(packet.session_id) {
+            return Err(ForwardError::NoSessionRoute);
+        }
         match self.transport.send_packet(packet.session_id, &packet.bytes) {
             Ok(()) => Ok(true),
             Err(error) if is_retryable(&error) => {
@@ -551,6 +555,20 @@ mod tests {
             Err(ForwardError::UnauthenticatedSession)
         ));
         assert!(forwarder.transport.sent.is_empty());
+    }
+
+    #[test]
+    fn changed_destination_owner_cannot_receive_queued_return_packet() {
+        let mut forwarder = bridge();
+        forwarder.tun.incoming.push_back(ipv4(20));
+        assert!(forwarder.poll_tun_once().unwrap());
+        forwarder.transport.destination_session = Some(SESSION + 1);
+        assert!(matches!(
+            forwarder.drain_to_client_once(),
+            Err(ForwardError::NoSessionRoute)
+        ));
+        assert!(forwarder.transport.sent.is_empty());
+        assert_eq!(forwarder.queued_packets(), 0);
     }
 
     #[test]

@@ -47,8 +47,19 @@ impl AddressGrant {
     ) -> Result<Self, R2cError> {
         if (ipv4.is_none() && ipv6.is_none())
             || allowed_paths.is_empty()
-            || ipv4.is_some_and(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
-            || ipv6.is_some_and(|ip| ip.is_unspecified() || ip.is_multicast())
+            || ipv4.is_some_and(|ip| {
+                ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+                    || ip.is_loopback()
+                    || ip.is_link_local()
+            })
+            || ipv6.is_some_and(|ip| {
+                ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_loopback()
+                    || ip.is_unicast_link_local()
+            })
         {
             return Err(R2cError::InvalidGrant);
         }
@@ -60,9 +71,13 @@ impl AddressGrant {
     }
 
     pub fn owns_destination(&self, packet: &[u8]) -> bool {
-        match packet[0] >> 4 {
-            4 => self.ipv4.is_some_and(|ip| packet[16..20] == ip.octets()),
-            6 => self.ipv6.is_some_and(|ip| packet[24..40] == ip.octets()),
+        match packet.first().map(|byte| byte >> 4) {
+            Some(4) if packet.len() >= 20 => {
+                self.ipv4.is_some_and(|ip| packet[16..20] == ip.octets())
+            }
+            Some(6) if packet.len() >= 40 => {
+                self.ipv6.is_some_and(|ip| packet[24..40] == ip.octets())
+            }
             _ => false,
         }
     }
@@ -310,5 +325,34 @@ fn data_header(
         message_id,
         payload_length: 0,
         reserved: 0,
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn destination_ownership_rejects_truncated_packets_without_panicking() {
+        let grant = AddressGrant::new(
+            Some(Ipv4Addr::new(10, 77, 0, 2)),
+            Some("fd77::2".parse().unwrap()),
+            BTreeSet::from([1]),
+        )
+        .unwrap();
+        assert!(!grant.owns_destination(&[]));
+        assert!(!grant.owns_destination(&[0x45]));
+        assert!(!grant.owns_destination(&[0x60]));
+        assert!(!grant.owns_destination(&[0x60; 39]));
+    }
+
+    #[test]
+    fn address_grants_reject_host_local_addresses() {
+        for address in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(169, 254, 1, 2)] {
+            assert!(AddressGrant::new(Some(address), None, BTreeSet::from([1])).is_err());
+        }
+        for address in [Ipv6Addr::LOCALHOST, "fe80::1".parse().unwrap()] {
+            assert!(AddressGrant::new(None, Some(address), BTreeSet::from([1])).is_err());
+        }
     }
 }

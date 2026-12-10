@@ -4,7 +4,7 @@ Standalone, authenticated UDP multipath relay written in Rust for Linux (`Ubuntu
 
 ## Linux TUN worker staging
 
-The disabled-by-default cancellable TUN worker and disposable namespace check are described in [LINUX_TUN_WORKER.md](LINUX_TUN_WORKER.md). No live forwarding or system networking is enabled.
+The disabled-by-default cancellable TUN worker and disposable namespace check are described in [LINUX_TUN_WORKER.md](LINUX_TUN_WORKER.md). The [Linux validation and release gates](SPRINT10_LINUX_VALIDATION.md) include an opt-in kernel TUN probe and rollback procedure. No live forwarding or system networking is enabled.
 
 ## Loopback packet lab
 
