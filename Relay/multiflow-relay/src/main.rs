@@ -1,6 +1,7 @@
 mod protocol;
 mod reassembly;
 mod replay;
+mod tun;
 
 use crate::protocol::{
     build_signed_handshake_ack, encode_ack_payload, encode_unencrypted_handshake, fingerprint_hex,
@@ -48,6 +49,8 @@ struct RelayConfig {
     max_buffered_bytes_per_session: usize,
     reorder_timeout_ms: u64,
     metrics_interval_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tun: Option<tun::TunConfig>,
 }
 
 impl Default for RelayConfig {
@@ -69,6 +72,7 @@ impl Default for RelayConfig {
             max_buffered_bytes_per_session: 2 * 1024 * 1024,
             reorder_timeout_ms: 120,
             metrics_interval_seconds: 15,
+            tun: None,
         }
     }
 }
@@ -572,6 +576,12 @@ fn main() {
             eprintln!("invalid JSON config {path}: {e}");
             std::process::exit(1);
         });
+        if let Some(tun_config) = &cfg.tun {
+            tun_config.validate().unwrap_or_else(|error| {
+                eprintln!("TUN config error: {error}");
+                std::process::exit(1);
+            });
+        }
         if let Some(id_f) = &cfg.identity_key_file {
             read_protected_hex_file(Path::new(id_f)).unwrap_or_else(|e| {
                 eprintln!("identity_key_file error: {e}");
@@ -682,6 +692,13 @@ fn main() {
         config.psk_hex.as_ref().map(|h| decode_hex(h).expect("invalid psk_hex"))
     };
 
+    let _tun_device = config.tun.as_ref().map(|tun_config| {
+        tun::TunDevice::open(tun_config).unwrap_or_else(|error| {
+            eprintln!("failed to open TUN device {}: {error}", tun_config.name);
+            std::process::exit(1);
+        })
+    });
+
     let mut server = RelayServer::new(config.clone(), signing_key, psk).expect("failed to init server");
     let socket = UdpSocket::bind(&config.bind_address).expect("failed to bind UDP relay port");
     socket
@@ -699,6 +716,13 @@ fn main() {
             "max_active_sessions": config.max_active_sessions,
         }),
     );
+
+    if let Some(tun_config) = &config.tun {
+        server.log_json(
+            "tun_opened",
+            serde_json::json!({ "name": tun_config.name, "mtu": tun_config.mtu, "forwarding_enabled": false }),
+        );
+    }
 
     let mut buf = [0u8; MAX_TARGET_DATAGRAM_BYTES + 64];
     let mut last_metrics = Instant::now();
@@ -756,6 +780,14 @@ fn main() {
 mod tests {
     use super::*;
     use crate::protocol::{FrameHeader, FLAG_ENCRYPTED, MAGIC, VERSION};
+
+    #[test]
+    fn test_tun_is_absent_from_default_config_and_old_json() {
+        let default_json = serde_json::to_string(&RelayConfig::default()).unwrap();
+        assert!(!default_json.contains("\"tun\""));
+        let old_config: RelayConfig = serde_json::from_str(r#"{"bind_address":"127.0.0.1:5895"}"#).unwrap();
+        assert!(old_config.tun.is_none());
+    }
 
     #[test]
     fn test_replay_window_bounds() {

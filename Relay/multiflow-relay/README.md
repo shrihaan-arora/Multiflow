@@ -102,6 +102,18 @@ Because `/etc/multiflow` is `0700` owned by `multiflow:multiflow`, non-privilege
      ```
   > **Note:** Ordinary file deletion (`rm -f` / `rm -rf`) on SSD/APFS or Linux flash volumes does **not** guarantee physical erasure of underlying storage blocks due to wear leveling and copy-on-write snapshots. Prefer **Option A (`--psk-stdin`)** so plaintext PSK never lands on local disk.
 
+## Optional Linux TUN device foundation
+
+The relay continues to run as an authenticated UDP benchmark endpoint by default. To opt in to opening a Linux TUN device, add this field to the relay JSON configuration:
+
+```json
+"tun": { "name": "mf_tun0", "mtu": 1280 }
+```
+
+`check-config` validates the name (1–15 ASCII letters, digits, `_`, or `-`) and MTU (1280–65535) without opening the device. On `serve`, the relay opens `/dev/net/tun` with `IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL` (refusing to attach to an existing interface) only when `tun` is present. The process needs permission to open that device (typically `CAP_NET_ADMIN`); a missing device or denied permission fails startup with an error. The configured MTU is a packet I/O limit; this code does not set the kernel interface MTU. The module exposes validated IPv4/IPv6 packet reads and single-packet writes, but this foundation does **not** yet forward UDP payloads into TUN, read TUN packets in the serve loop, assign addresses, configure routes, enable forwarding, or change NAT/firewall settings. Do not add traffic routes to this device until the authenticated packet data plane is implemented.
+
+The unit tests use an in-memory packet I/O mock and require neither a TUN device nor elevated privileges.
+
 ## 4. Operations: Upgrade, Rollback & Key Rotation
 
 - **Upgrade:** Keep previous binary at `/usr/local/bin/multiflow-relay.prev`, validate config (`sudo -u multiflow multiflow-relay check-config --config /etc/multiflow/relay.json`), install new release binary, `sudo systemctl restart multiflow-relay`, and verify health (`sudo journalctl -u multiflow-relay -n 20` shows `relay_listening` and `relay_metrics`).
