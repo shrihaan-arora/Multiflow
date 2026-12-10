@@ -59,10 +59,22 @@ impl AddressGrant {
         })
     }
 
-    fn owns_destination(&self, packet: &[u8]) -> bool {
+    pub fn owns_destination(&self, packet: &[u8]) -> bool {
         match packet[0] >> 4 {
             4 => self.ipv4.is_some_and(|ip| packet[16..20] == ip.octets()),
             6 => self.ipv6.is_some_and(|ip| packet[24..40] == ip.octets()),
+            _ => false,
+        }
+    }
+
+    pub fn owns_source(&self, packet: &[u8]) -> bool {
+        match packet.first().map(|byte| byte >> 4) {
+            Some(4) if packet.len() >= 20 => {
+                self.ipv4.is_some_and(|ip| packet[12..16] == ip.octets())
+            }
+            Some(6) if packet.len() >= 40 => {
+                self.ipv6.is_some_and(|ip| packet[8..24] == ip.octets())
+            }
             _ => false,
         }
     }
@@ -110,6 +122,20 @@ impl R2cTransport {
     pub fn drop_pending(&mut self) {
         self.pending.clear();
         self.pending_bytes = 0;
+    }
+
+    /// Discard a prepared logical frame when the UDP send fails. Sequence values
+    /// remain consumed so a retry can never reuse an AEAD nonce.
+    pub fn abort_prepared(&mut self, packet_sequence: u64) {
+        if let Some(index) = self.pending.iter().position(|pending| {
+            pending
+                .attempts
+                .iter()
+                .any(|attempt| attempt.packet_sequence == packet_sequence)
+        }) {
+            let removed = self.pending.remove(index).unwrap();
+            self.pending_bytes -= removed.packet.len();
+        }
     }
 
     pub fn encode_packet(

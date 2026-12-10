@@ -55,15 +55,24 @@ fn ipv6(source: [u8; 16], destination: [u8; 16]) -> Vec<u8> {
     packet
 }
 
-fn handshake_wire(
+pub(crate) fn handshake_wire(
     session_id: u64,
     supplied_psk: Option<&[u8]>,
     client_key: Option<&SigningKey>,
 ) -> Vec<u8> {
+    handshake_wire_with_nonce(session_id, supplied_psk, client_key, [session_id as u8; 16])
+}
+
+pub(crate) fn handshake_wire_with_nonce(
+    session_id: u64,
+    supplied_psk: Option<&[u8]>,
+    client_key: Option<&SigningKey>,
+    client_nonce: [u8; 16],
+) -> Vec<u8> {
     let mut init = HandshakeInit {
         session_id,
         timestamp_ms: unix_now_ms(),
-        client_nonce: [0x23; 16],
+        client_nonce,
         client_ephemeral_pub: [0x37; 32],
         client_identity_pub: client_key
             .map(|key| key.verifying_key().to_bytes())

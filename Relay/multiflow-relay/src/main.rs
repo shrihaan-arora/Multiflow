@@ -1,3 +1,4 @@
+mod localhost_lab;
 mod packet_forwarder;
 mod protocol;
 mod r2c_transport;
@@ -5,15 +6,14 @@ mod reassembly;
 mod replay;
 mod tun;
 
+use crate::packet_forwarder::ForwardingAuthPolicy;
 use crate::protocol::{
     build_signed_handshake_ack, encode_ack_payload, encode_unencrypted_handshake, fingerprint_hex,
-    verify_client_signature, verify_psk_mac, CipherContext, FrameHeader, FrameType,
-    HandshakeInit, HandshakeStatusCode, CONTROL_PAYLOAD_SIZE, HEARTBEAT_PAYLOAD_SIZE,
-    MAX_TARGET_DATAGRAM_BYTES,
+    verify_client_signature, verify_psk_mac, CipherContext, FrameHeader, FrameType, HandshakeInit,
+    HandshakeStatusCode, CONTROL_PAYLOAD_SIZE, HEARTBEAT_PAYLOAD_SIZE, MAX_TARGET_DATAGRAM_BYTES,
 };
-use crate::packet_forwarder::ForwardingAuthPolicy;
-use crate::reassembly::ReassemblyBuffer;
 use crate::r2c_transport::{AddressGrant, OutboundFrame, R2cError, R2cTransport, PATH_MAX_AGE};
+use crate::reassembly::ReassemblyBuffer;
 use crate::replay::ReplayWindow;
 use ed25519_dalek::SigningKey;
 use rand::RngCore;
@@ -57,6 +57,8 @@ struct RelayConfig {
     tun: Option<tun::TunConfig>,
     #[serde(skip_serializing_if = "ForwardingAuthPolicy::is_disabled")]
     ip_forwarding_authorization: ForwardingAuthPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    localhost_packet_lab: Option<localhost_lab::LabConfig>,
 }
 
 impl Default for RelayConfig {
@@ -80,6 +82,7 @@ impl Default for RelayConfig {
             metrics_interval_seconds: 15,
             tun: None,
             ip_forwarding_authorization: ForwardingAuthPolicy::Disabled,
+            localhost_packet_lab: None,
         }
     }
 }
@@ -123,7 +126,11 @@ struct RelayServer {
 }
 
 impl RelayServer {
-    fn new(config: RelayConfig, signing_key: SigningKey, psk: Option<Vec<u8>>) -> Result<Self, String> {
+    fn new(
+        config: RelayConfig,
+        signing_key: SigningKey,
+        psk: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
         let mut allowed_client_keys = HashSet::new();
         for hex_str in &config.allowed_client_pubkeys_hex {
             let bytes = decode_hex(hex_str)?;
@@ -132,7 +139,12 @@ impl RelayServer {
                 .map_err(|_| "allowed_client_pubkeys_hex entry must be 32 bytes")?;
             allowed_client_keys.insert(arr);
         }
-        config.ip_forwarding_authorization.validate_configuration(psk.as_deref(), allowed_client_keys.len())?;
+        config
+            .ip_forwarding_authorization
+            .validate_configuration(psk.as_deref(), allowed_client_keys.len())?;
+        if let Some(lab) = &config.localhost_packet_lab {
+            lab.validate(&config)?;
+        }
         Ok(Self {
             config,
             signing_key,
@@ -172,7 +184,12 @@ impl RelayServer {
         let now = Instant::now();
 
         if header.frame_type == FrameType::HandshakeInit {
-            return self.handle_handshake(header, &raw[crate::protocol::HEADER_WIRE_SIZE..], peer, now);
+            return self.handle_handshake(
+                header,
+                &raw[crate::protocol::HEADER_WIRE_SIZE..],
+                peer,
+                now,
+            );
         }
 
         let Some(sess) = self.sessions.get_mut(&header.session_id) else {
@@ -195,14 +212,23 @@ impl RelayServer {
             }
         };
 
-        if !sess.replay_window.check_and_mark(dec_header.packet_sequence) {
+        if !sess
+            .replay_window
+            .check_and_mark(dec_header.packet_sequence)
+        {
             sess.replayed_frames += 1;
             return None;
         }
 
         sess.last_activity = now;
         sess.received_frames += 1;
-        sess.observed_paths.insert(dec_header.path_id, ObservedPath { peer, last_seen: now });
+        sess.observed_paths.insert(
+            dec_header.path_id,
+            ObservedPath {
+                peer,
+                last_seen: now,
+            },
+        );
 
         let mut echoed_ts_nanos = 0u64;
         let mut close_after_ack = false;
@@ -357,7 +383,13 @@ impl RelayServer {
                 outgoing_packet_seq: 0,
                 r2c_transport: R2cTransport::default(),
                 last_activity: now,
-                observed_paths: HashMap::from([(header.path_id, ObservedPath { peer, last_seen: now })]),
+                observed_paths: HashMap::from([(
+                    header.path_id,
+                    ObservedPath {
+                        peer,
+                        last_seen: now,
+                    },
+                )]),
                 received_frames: 0,
                 invalid_frames: 0,
                 replayed_frames: 0,
@@ -405,7 +437,11 @@ impl RelayServer {
         encode_unencrypted_handshake(&ack_header, &ack_bytes).ok()
     }
 
-    fn validate_handshake_init(&mut self, init: &HandshakeInit, now: Instant) -> HandshakeStatusCode {
+    fn validate_handshake_init(
+        &mut self,
+        init: &HandshakeInit,
+        now: Instant,
+    ) -> HandshakeStatusCode {
         let now_ms = unix_now_ms();
         let skew_ms = (self.config.handshake_skew_seconds as i64) * 1000;
         if (now_ms - init.timestamp_ms).abs() > skew_ms {
@@ -457,70 +493,122 @@ impl RelayServer {
     /// Explicit provisioner-only hook. No live code calls it or assigns addresses.
     #[allow(dead_code)]
     fn grant_forwarding_addresses(
-        &mut self, session_id: u64, ipv4: Option<Ipv4Addr>, ipv6: Option<Ipv6Addr>,
+        &mut self,
+        session_id: u64,
+        ipv4: Option<Ipv4Addr>,
+        ipv6: Option<Ipv6Addr>,
         allowed_paths: BTreeSet<u8>,
     ) -> Result<(), R2cError> {
-        if !self.is_ip_forwarding_authorized(session_id) { return Err(R2cError::Unauthorized); }
+        if !self.is_ip_forwarding_authorized(session_id) {
+            return Err(R2cError::Unauthorized);
+        }
         let grant = AddressGrant::new(ipv4, ipv6, allowed_paths)?;
         if self.sessions.iter().any(|(other_id, other)| {
-            *other_id != session_id && other.r2c_transport.grant.as_ref().is_some_and(|existing| {
-                grant.ipv4.is_some() && grant.ipv4 == existing.ipv4
-                    || grant.ipv6.is_some() && grant.ipv6 == existing.ipv6
-            })
-        }) { return Err(R2cError::AddressInUse); }
-        let session = self.sessions.get_mut(&session_id).ok_or(R2cError::Unauthorized)?;
-        if session.r2c_transport.pending_count() != 0 { return Err(R2cError::InvalidGrant); }
+            *other_id != session_id
+                && other.r2c_transport.grant.as_ref().is_some_and(|existing| {
+                    grant.ipv4.is_some() && grant.ipv4 == existing.ipv4
+                        || grant.ipv6.is_some() && grant.ipv6 == existing.ipv6
+                })
+        }) {
+            return Err(R2cError::AddressInUse);
+        }
+        let session = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(R2cError::Unauthorized)?;
+        if session.r2c_transport.pending_count() != 0 {
+            return Err(R2cError::InvalidGrant);
+        }
         session.r2c_transport.grant = Some(grant);
         Ok(())
     }
 
     /// Encrypt one owned raw IP packet. No live socket or TUN loop calls this.
     #[allow(dead_code)]
-    fn prepare_r2c_packet(&mut self, session_id: u64, packet: &[u8], now: Instant) -> Result<OutboundFrame, R2cError> {
+    fn prepare_r2c_packet(
+        &mut self,
+        session_id: u64,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<OutboundFrame, R2cError> {
         let timeout = Duration::from_secs(self.config.session_timeout_seconds);
-        let session = self.sessions.get_mut(&session_id).ok_or(R2cError::Unauthorized)?;
-        if !session.ip_forwarding_authorized || now.saturating_duration_since(session.last_activity) > timeout {
+        let session = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(R2cError::Unauthorized)?;
+        if !session.ip_forwarding_authorized
+            || now.saturating_duration_since(session.last_activity) > timeout
+        {
             session.r2c_transport.clear();
             return Err(R2cError::Unauthorized);
         }
-        if session.r2c_transport.grant.is_none() { return Err(R2cError::NoAddressGrant); }
+        if session.r2c_transport.grant.is_none() {
+            return Err(R2cError::NoAddressGrant);
+        }
         let (path_id, peer) = eligible_return_path(session, now).ok_or(R2cError::NoEligiblePath)?;
-        session.r2c_transport.encode_packet(&session.r2c, session_id, packet, path_id, peer, &mut session.outgoing_packet_seq, now)
+        session.r2c_transport.encode_packet(
+            &session.r2c,
+            session_id,
+            packet,
+            path_id,
+            peer,
+            &mut session.outgoing_packet_seq,
+            now,
+        )
     }
 
     /// Deterministic retry driver for a future, cancellable production sender.
     #[allow(dead_code)]
-    fn retry_r2c_due(&mut self, session_id: u64, now: Instant) -> Result<Vec<OutboundFrame>, R2cError> {
+    fn retry_r2c_due(
+        &mut self,
+        session_id: u64,
+        now: Instant,
+    ) -> Result<Vec<OutboundFrame>, R2cError> {
         let timeout = Duration::from_secs(self.config.session_timeout_seconds);
-        let session = self.sessions.get_mut(&session_id).ok_or(R2cError::Unauthorized)?;
-        if !session.ip_forwarding_authorized || now.saturating_duration_since(session.last_activity) > timeout {
+        let session = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(R2cError::Unauthorized)?;
+        if !session.ip_forwarding_authorized
+            || now.saturating_duration_since(session.last_activity) > timeout
+        {
             session.r2c_transport.clear();
             return Err(R2cError::Unauthorized);
         }
-        if session.r2c_transport.grant.is_none() { return Err(R2cError::NoAddressGrant); }
+        if session.r2c_transport.grant.is_none() {
+            return Err(R2cError::NoAddressGrant);
+        }
         let Some((path_id, peer)) = eligible_return_path(session, now) else {
             session.r2c_transport.drop_pending();
             return Err(R2cError::NoEligiblePath);
         };
-        session.r2c_transport.retry_due(&session.r2c, session_id, path_id, peer, &mut session.outgoing_packet_seq, now)
+        session.r2c_transport.retry_due(
+            &session.r2c,
+            session_id,
+            path_id,
+            peer,
+            &mut session.outgoing_packet_seq,
+            now,
+        )
     }
 
     #[allow(dead_code)] // Reserved for the future production transport adapter.
     fn is_ip_forwarding_authorized(&self, session_id: u64) -> bool {
-        self.sessions
-            .get(&session_id)
-            .is_some_and(|session| {
-                session.ip_forwarding_authorized
-                    && Instant::now().saturating_duration_since(session.last_activity)
-                        <= Duration::from_secs(self.config.session_timeout_seconds)
-            })
+        self.sessions.get(&session_id).is_some_and(|session| {
+            session.ip_forwarding_authorized
+                && Instant::now().saturating_duration_since(session.last_activity)
+                    <= Duration::from_secs(self.config.session_timeout_seconds)
+        })
     }
 
     fn check_handshake_rate(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let bucket = self.handshake_rate.entry(ip).or_insert_with(|| IpRateBucket {
-            window_start: now,
-            attempts: 0,
-        });
+        let bucket = self
+            .handshake_rate
+            .entry(ip)
+            .or_insert_with(|| IpRateBucket {
+                window_start: now,
+                attempts: 0,
+            });
         if now.saturating_duration_since(bucket.window_start) >= Duration::from_secs(60) {
             bucket.window_start = now;
             bucket.attempts = 0;
@@ -533,11 +621,7 @@ impl RelayServer {
         self.maintenance_tick_with_sink(now, &mut |_, _| {});
     }
 
-    fn maintenance_tick_with_sink(
-        &mut self,
-        now: Instant,
-        sink: &mut impl FnMut(u64, Vec<u8>),
-    ) {
+    fn maintenance_tick_with_sink(&mut self, now: Instant, sink: &mut impl FnMut(u64, Vec<u8>)) {
         for (session_id, sess) in &mut self.sessions {
             if now.saturating_duration_since(sess.last_activity)
                 > Duration::from_secs(self.config.session_timeout_seconds)
@@ -617,7 +701,8 @@ fn write_protected_file(path: &Path, contents: &str) -> Result<(), String> {
         .mode(0o600)
         .open(path)
         .map_err(|e| e.to_string())?;
-    file.write_all(contents.as_bytes()).map_err(|e| e.to_string())?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| e.to_string())?;
     let perms = fs::Permissions::from_mode(0o600);
     fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
     Ok(())
@@ -703,7 +788,10 @@ fn run_keygen(out_dir: Option<PathBuf>) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(String::as_str) == Some("check-config") {
-        let cfg_path = args.windows(2).find(|w| w[0] == "--config").map(|w| w[1].as_str());
+        let cfg_path = args
+            .windows(2)
+            .find(|w| w[0] == "--config")
+            .map(|w| w[1].as_str());
         let Some(path) = cfg_path else {
             eprintln!("Usage: multiflow-relay check-config --config <path>");
             std::process::exit(2);
@@ -729,19 +817,23 @@ fn main() {
             });
         }
         let file_psk = if let Some(psk_f) = &cfg.psk_file {
-            Some(read_protected_hex_file(Path::new(psk_f)).unwrap_or_else(|e| {
-                eprintln!("psk_file error: {e}");
-                std::process::exit(1);
-            }))
+            Some(
+                read_protected_hex_file(Path::new(psk_f)).unwrap_or_else(|e| {
+                    eprintln!("psk_file error: {e}");
+                    std::process::exit(1);
+                }),
+            )
         } else {
             None
         };
         if !cfg.ip_forwarding_authorization.is_disabled() {
             let configured_psk = file_psk.or_else(|| {
-                cfg.psk_hex.as_ref().map(|hex| decode_hex(hex).unwrap_or_else(|e| {
-                    eprintln!("psk_hex error: {e}");
-                    std::process::exit(1);
-                }))
+                cfg.psk_hex.as_ref().map(|hex| {
+                    decode_hex(hex).unwrap_or_else(|e| {
+                        eprintln!("psk_hex error: {e}");
+                        std::process::exit(1);
+                    })
+                })
             });
             for key in &cfg.allowed_client_pubkeys_hex {
                 let bytes = decode_hex(key).unwrap_or_else(|e| {
@@ -754,11 +846,20 @@ fn main() {
                 }
             }
             cfg.ip_forwarding_authorization
-                .validate_configuration(configured_psk.as_deref(), cfg.allowed_client_pubkeys_hex.len())
+                .validate_configuration(
+                    configured_psk.as_deref(),
+                    cfg.allowed_client_pubkeys_hex.len(),
+                )
                 .unwrap_or_else(|e| {
                     eprintln!("IP forwarding authorization error: {e}");
                     std::process::exit(1);
                 });
+        }
+        if let Some(lab) = &cfg.localhost_packet_lab {
+            lab.validate(&cfg).unwrap_or_else(|error| {
+                eprintln!("localhost lab config error: {error}");
+                std::process::exit(1);
+            });
         }
         println!(
             "{}",
@@ -791,7 +892,10 @@ fn main() {
         return;
     }
 
-    if args.iter().any(|a| a == "--psk-hex" || a.starts_with("--psk-hex=")) {
+    if args
+        .iter()
+        .any(|a| a == "--psk-hex" || a.starts_with("--psk-hex="))
+    {
         eprintln!("SECURITY ERROR: --psk-hex has been removed. Configure `psk_file` (0600) or pass `--psk-file <path>`.");
         std::process::exit(2);
     }
@@ -824,7 +928,8 @@ fn main() {
                 i += 2;
             }
             "--metrics-interval" if i + 1 < args.len() => {
-                config.metrics_interval_seconds = args[i + 1].parse().expect("invalid metrics-interval");
+                config.metrics_interval_seconds =
+                    args[i + 1].parse().expect("invalid metrics-interval");
                 i += 2;
             }
             _ => {
@@ -839,7 +944,8 @@ fn main() {
     }
 
     let signing_key = if let Some(key_file) = &config.identity_key_file {
-        let bytes = read_protected_hex_file(Path::new(key_file)).expect("failed loading identity_key_file");
+        let bytes =
+            read_protected_hex_file(Path::new(key_file)).expect("failed loading identity_key_file");
         let arr: [u8; 32] = bytes.try_into().expect("identity key must be 32 bytes");
         SigningKey::from_bytes(&arr)
     } else if let Some(hex_seed) = &config.identity_key_hex {
@@ -855,8 +961,16 @@ fn main() {
     let psk = if let Some(psk_path) = &config.psk_file {
         Some(read_protected_hex_file(Path::new(psk_path)).expect("failed loading psk_file"))
     } else {
-        config.psk_hex.as_ref().map(|h| decode_hex(h).expect("invalid psk_hex"))
+        config
+            .psk_hex
+            .as_ref()
+            .map(|h| decode_hex(h).expect("invalid psk_hex"))
     };
+
+    if config.localhost_packet_lab.is_some() {
+        localhost_lab::run(config, signing_key, psk);
+        return;
+    }
 
     let _tun_device = config.tun.as_ref().map(|tun_config| {
         tun::TunDevice::open(tun_config).unwrap_or_else(|error| {
@@ -865,7 +979,8 @@ fn main() {
         })
     });
 
-    let mut server = RelayServer::new(config.clone(), signing_key, psk).expect("failed to init server");
+    let mut server =
+        RelayServer::new(config.clone(), signing_key, psk).expect("failed to init server");
     let socket = UdpSocket::bind(&config.bind_address).expect("failed to bind UDP relay port");
     socket
         .set_read_timeout(Some(Duration::from_millis(50)))
@@ -908,7 +1023,10 @@ fn main() {
                     || err.kind() == std::io::ErrorKind::TimedOut
                     || err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => {
-                server.log_json("socket_error", serde_json::json!({ "error": err.to_string() }));
+                server.log_json(
+                    "socket_error",
+                    serde_json::json!({ "error": err.to_string() }),
+                );
             }
         }
 
@@ -955,7 +1073,8 @@ mod tests {
         let default_json = serde_json::to_string(&RelayConfig::default()).unwrap();
         assert!(!default_json.contains("\"tun\""));
         assert!(!default_json.contains("\"ip_forwarding_authorization\""));
-        let old_config: RelayConfig = serde_json::from_str(r#"{"bind_address":"127.0.0.1:5895"}"#).unwrap();
+        let old_config: RelayConfig =
+            serde_json::from_str(r#"{"bind_address":"127.0.0.1:5895"}"#).unwrap();
         assert!(old_config.tun.is_none());
     }
 
