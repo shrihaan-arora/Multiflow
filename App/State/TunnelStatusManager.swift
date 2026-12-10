@@ -27,6 +27,54 @@ public enum TunnelLifecycleStatus: Equatable, Sendable {
     }
 }
 
+/// Abstraction over a loaded VPN configuration handle for deterministic unit testing.
+@MainActor
+public protocol TunnelConfigurationHandling: AnyObject {
+    var providerBundleIdentifier: String? { get }
+    var localizedDescription: String? { get }
+    var connectionStatus: NEVPNStatus { get }
+    func observeStatusChanges(handler: @escaping @MainActor (NEVPNStatus) -> Void) -> NSObjectProtocol?
+    func stopTunnel()
+}
+
+private final class SystemTunnelConfigurationHandle: TunnelConfigurationHandling {
+    private let manager: NETunnelProviderManager
+
+    init(manager: NETunnelProviderManager) {
+        self.manager = manager
+    }
+
+    var providerBundleIdentifier: String? {
+        (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+    }
+
+    var localizedDescription: String? {
+        manager.localizedDescription
+    }
+
+    var connectionStatus: NEVPNStatus {
+        manager.connection.status
+    }
+
+    func observeStatusChanges(handler: @escaping @MainActor (NEVPNStatus) -> Void) -> NSObjectProtocol? {
+        NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange,
+            object: manager.connection,
+            queue: .main
+        ) { notification in
+            guard let connection = notification.object as? NEVPNConnection else { return }
+            let newStatus = connection.status
+            Task { @MainActor in
+                handler(newStatus)
+            }
+        }
+    }
+
+    func stopTunnel() {
+        manager.connection.stopVPNTunnel()
+    }
+}
+
 /// Manages host-side VPN preference inspection and safe start/stop requests for
 /// `com.multiflow.app.packet-tunnel`. Gracefully surfaces macOS NetworkExtension entitlement
 /// and provisioning blockers without crashing under ad-hoc local signing.
@@ -34,15 +82,22 @@ public enum TunnelLifecycleStatus: Equatable, Sendable {
 @Observable
 public final class TunnelStatusManager {
     public static let extensionBundleIdentifier = "com.multiflow.app.packet-tunnel"
+    public typealias ConfigurationLoader = @MainActor () async throws -> [any TunnelConfigurationHandling]
 
     public private(set) var status: TunnelLifecycleStatus = .unknown
     public private(set) var statusDetail: String = "Foundation target ready (routing disabled)"
     public private(set) var isRefreshing: Bool = false
 
-    private var activeManager: NETunnelProviderManager?
+    private let loadConfigurations: ConfigurationLoader
+    private var activeHandle: (any TunnelConfigurationHandling)?
     nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
 
-    public init() {}
+    public init(loadConfigurations: ConfigurationLoader? = nil) {
+        self.loadConfigurations = loadConfigurations ?? {
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            return managers.map { SystemTunnelConfigurationHandle(manager: $0) }
+        }
+    }
 
     deinit {
         if let observer = statusObserver {
@@ -56,44 +111,38 @@ public final class TunnelStatusManager {
         defer { isRefreshing = false }
 
         do {
-            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            if let matching = managers.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.extensionBundleIdentifier
-            }) {
-                activeManager = matching
-                observeStatusChanges(for: matching)
-                applyNEVPNStatus(matching.connection.status)
+            let handles = try await loadConfigurations()
+            if let matching = handles.first(where: { $0.providerBundleIdentifier == Self.extensionBundleIdentifier }) {
+                activeHandle = matching
+                if let observer = statusObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                }
+                statusObserver = matching.observeStatusChanges { [weak self] newStatus in
+                    self?.applyNEVPNStatus(newStatus)
+                }
+                applyNEVPNStatus(matching.connectionStatus)
                 statusDetail = "VPN configuration loaded (\(matching.localizedDescription ?? "Multiflow"))"
             } else {
-                activeManager = nil
+                clearActiveHandle()
                 status = .notConfigured
                 statusDetail = "No VPN profile installed yet (foundation mode; routing disabled)"
             }
         } catch {
-            activeManager = nil
+            clearActiveHandle()
             status = .provisioningBlocked(error.localizedDescription)
             statusDetail = "NetworkExtension unavailable under current signing: \(error.localizedDescription)"
         }
     }
 
     public func stopIfActive() {
-        activeManager?.connection.stopVPNTunnel()
+        activeHandle?.stopTunnel()
     }
 
-    private func observeStatusChanges(for manager: NETunnelProviderManager) {
+    private func clearActiveHandle() {
+        activeHandle = nil
         if let observer = statusObserver {
             NotificationCenter.default.removeObserver(observer)
-        }
-        statusObserver = NotificationCenter.default.addObserver(
-            forName: .NEVPNStatusDidChange,
-            object: manager.connection,
-            queue: .main
-        ) { [weak self] notification in
-            guard let connection = notification.object as? NEVPNConnection else { return }
-            let newStatus = connection.status
-            Task { @MainActor [weak self] in
-                self?.applyNEVPNStatus(newStatus)
-            }
+            statusObserver = nil
         }
     }
 

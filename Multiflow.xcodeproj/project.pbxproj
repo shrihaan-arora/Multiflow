@@ -30,6 +30,7 @@
 		A10000010000000000000015 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000020000000000000016 /* NetworkExtension.framework */; };
 		A10000010000000000000016 /* com.multiflow.app.packet-tunnel.systemextension in Embed System Extensions */ = {isa = PBXBuildFile; fileRef = A10000020000000000000017 /* com.multiflow.app.packet-tunnel.systemextension */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A10000010000000000000017 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000019 /* main.swift */; };
+		A10000010000000000000018 /* TunnelStatusManagerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002000000000000001A /* TunnelStatusManagerTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -39,6 +40,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = A10000050000000000000002;
 			remoteInfo = MultiflowPacketTunnel;
+		};
+		A100000C0000000000000002 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000070000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A10000050000000000000001;
+			remoteInfo = Multiflow;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -82,6 +90,8 @@
 		A10000020000000000000017 /* com.multiflow.app.packet-tunnel.systemextension */ = {isa = PBXFileReference; explicitFileType = "wrapper.system-extension"; includeInIndex = 0; path = com.multiflow.app.packet-tunnel.systemextension; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000020000000000000018 /* MultiflowPacketTunnel.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MultiflowPacketTunnel.entitlements; sourceTree = "<group>"; };
 		A10000020000000000000019 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		A1000002000000000000001A /* TunnelStatusManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelStatusManagerTests.swift; sourceTree = "<group>"; };
+		A1000002000000000000001B /* MultiflowTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MultiflowTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -102,6 +112,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A10000030000000000000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -110,6 +127,7 @@
 			children = (
 				A10000040000000000000002 /* App */,
 				A1000004000000000000000B /* PacketTunnel */,
+				A1000004000000000000000C /* Tests */,
 				A10000040000000000000004 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -139,6 +157,7 @@
 			children = (
 				A10000020000000000000003 /* Multiflow.app */,
 				A10000020000000000000017 /* com.multiflow.app.packet-tunnel.systemextension */,
+				A1000002000000000000001B /* MultiflowTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -216,6 +235,14 @@
 			path = PacketTunnel;
 			sourceTree = "<group>";
 		};
+		A1000004000000000000000C /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				A1000002000000000000001A /* TunnelStatusManagerTests.swift */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -259,6 +286,25 @@
 			productReference = A10000020000000000000017 /* com.multiflow.app.packet-tunnel.systemextension */;
 			productType = "com.apple.product-type.system-extension";
 		};
+		A10000050000000000000003 /* MultiflowTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000090000000000000004 /* Build configuration list for PBXNativeTarget "MultiflowTests" */;
+			buildPhases = (
+				A10000060000000000000003 /* Sources */,
+				A10000030000000000000003 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A100000E0000000000000002 /* PBXTargetDependency */,
+			);
+			name = MultiflowTests;
+			packageProductDependencies = (
+			);
+			productName = MultiflowTests;
+			productReference = A1000002000000000000001B /* MultiflowTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -287,6 +333,7 @@
 			targets = (
 				A10000050000000000000001 /* Multiflow */,
 				A10000050000000000000002 /* MultiflowPacketTunnel */,
+				A10000050000000000000003 /* MultiflowTests */,
 			);
 		};
 /* End PBXProject section */
@@ -325,6 +372,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A10000060000000000000003 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000018 /* TunnelStatusManagerTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -332,6 +387,11 @@
 			isa = PBXTargetDependency;
 			target = A10000050000000000000002 /* MultiflowPacketTunnel */;
 			targetProxy = A100000C0000000000000001 /* PBXContainerItemProxy */;
+		};
+		A100000E0000000000000002 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A10000050000000000000001 /* Multiflow */;
+			targetProxy = A100000C0000000000000002 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -462,6 +522,32 @@
 			};
 			name = Release;
 		};
+		A100000B0000000000000007 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.multiflow.app.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Multiflow.app/Contents/MacOS/Multiflow";
+			};
+			name = Debug;
+		};
+		A100000B0000000000000008 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.multiflow.app.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Multiflow.app/Contents/MacOS/Multiflow";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -488,6 +574,15 @@
 			buildConfigurations = (
 				A100000B0000000000000005 /* Debug */,
 				A100000B0000000000000006 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A10000090000000000000004 /* Build configuration list for PBXNativeTarget "MultiflowTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A100000B0000000000000007 /* Debug */,
+				A100000B0000000000000008 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
