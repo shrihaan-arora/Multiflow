@@ -167,6 +167,35 @@ public struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+
+                // 5. System Packet Tunnel Foundation Status
+                MultiflowCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("Packet Tunnel Foundation", systemImage: "lock.shield")
+                                .font(.headline)
+                            Spacer()
+                            Text(appState.tunnelStatusManager.status.label)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.secondary.opacity(0.15), in: Capsule())
+                        }
+
+                        Text(appState.tunnelStatusManager.statusDetail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        HStack {
+                            Button("Refresh Tunnel Status") {
+                                Task { await appState.tunnelStatusManager.refreshStatus() }
+                            }
+                            .disabled(appState.tunnelStatusManager.isRefreshing)
+
+                            Spacer()
+                        }
+                    }
+                }
             }
             .padding(MultiflowTheme.Spacing.lg)
         }

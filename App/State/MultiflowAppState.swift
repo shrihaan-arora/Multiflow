@@ -89,6 +89,7 @@ public final class MultiflowAppState {
     public private(set) var isRefreshing: Bool = false
     public private(set) var isProbing: Bool = false
     public private(set) var statusBannerMessage: String?
+    public let tunnelStatusManager = TunnelStatusManager()
 
     // Experimental Milestones 7-13 Multipath Transport Lab (strictly opt-in, disabled by default)
     public var isExperimentalTransportEnabled: Bool = false
@@ -122,6 +123,7 @@ public final class MultiflowAppState {
             enablePeriodicSampling: true
         )
         apply(snapshot: await connectionManager.snapshot())
+        await tunnelStatusManager.refreshStatus()
 
         subscriptionTask = Task { [weak self, connectionManager] in
             for await snapshot in connectionManager.stateUpdates() {
