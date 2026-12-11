@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Disposable namespace kernel TUN read/write probe; not the relay data plane."""
 
+import contextlib
 import fcntl
 import os
 import select
@@ -8,12 +9,14 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 TUNSETIFF = 0x400454CA
 IFF_TUN = 0x0001
 IFF_NO_PI = 0x1000
 IFF_TUN_EXCL = 0x8000
 NAME = "mf-kernel-probe"
+MAX_IGNORED_PACKETS = 64
 
 
 def ip(*args):
@@ -86,7 +89,67 @@ def self_test():
     pseudo += b"\0\0\0" + bytes([socket.IPPROTO_UDP])
     assert checksum(pseudo + answer6[40:]) == 0
     assert struct.unpack("!HH", answer6[40:44]) == (43991, 12345)
+
+    # A newly raised dual-stack TUN may emit an unrelated IPv6 control packet
+    # before the IPv4 probe. Ignore it, but never accept a wrong UDP payload.
+    reader, writer = socket.socketpair(type=socket.SOCK_DGRAM)
+    with contextlib.closing(reader), contextlib.closing(writer):
+        writer.send(bytes(ipv6) + udp)
+        writer.send(bytes(ipv4) + udp[:-1] + b"X")
+        writer.send(bytes(ipv4) + udp)
+        assert read_expected_packet(reader.fileno(), socket.AF_INET,
+                                    "10.77.0.1", "10.77.0.2", payload) == bytes(ipv4) + udp
+    reader, writer = socket.socketpair(type=socket.SOCK_DGRAM)
+    with contextlib.closing(reader), contextlib.closing(writer):
+        writer.send(bytes(ipv4) + udp)
+        assert read_expected_packet(reader.fileno(), socket.AF_INET6,
+                                    "fd77::1", "fd77::2", payload, timeout=0.01) is None
     print("kernel TUN packet construction self-test: PASS")
+
+
+def expected_packet(packet, family, source, target, payload):
+    if not packet or len(packet) > 1280:
+        return False
+    if family == socket.AF_INET:
+        if len(packet) < 28 or packet[0] >> 4 != 4:
+            return False
+        offset = (packet[0] & 15) * 4
+        if (offset < 20 or len(packet) < offset + 8 or packet[9] != socket.IPPROTO_UDP
+                or int.from_bytes(packet[2:4], "big") != len(packet)
+                or packet[12:16] != socket.inet_aton(source)
+                or packet[16:20] != socket.inet_aton(target)):
+            return False
+    else:
+        if (len(packet) < 48 or packet[0] >> 4 != 6
+                or packet[6] != socket.IPPROTO_UDP
+                or int.from_bytes(packet[4:6], "big") + 40 != len(packet)
+                or packet[8:24] != socket.inet_pton(socket.AF_INET6, source)
+                or packet[24:40] != socket.inet_pton(socket.AF_INET6, target)):
+            return False
+        offset = 40
+    udp = packet[offset:]
+    return (len(udp) == 8 + len(payload)
+            and int.from_bytes(udp[0:2], "big") != 0
+            and int.from_bytes(udp[2:4], "big") == 43991
+            and int.from_bytes(udp[4:6], "big") == len(udp)
+            and udp[8:] == payload)
+
+
+def read_expected_packet(tun, family, source, target, payload, timeout=2):
+    deadline = time.monotonic() + timeout
+    ignored = 0
+    while ignored < MAX_IGNORED_PACKETS:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([tun], [], [], remaining)[0]:
+            return None
+        try:
+            packet = os.read(tun, 1281)
+        except BlockingIOError:
+            continue
+        if expected_packet(packet, family, source, target, payload):
+            return packet
+        ignored += 1
+    raise AssertionError(f"ignored {MAX_IGNORED_PACKETS} unrelated TUN packets")
 
 
 def roundtrip(tun, family, source, target):
@@ -95,12 +158,8 @@ def roundtrip(tun, family, source, target):
         client.bind((source, 0))
         payload = b"multiflow-kernel-tun-probe"
         client.sendto(payload, (target, 43991))
-        readable, _, _ = select.select([tun], [], [], 2)
-        assert readable, "kernel did not send packet to TUN"
-        packet = os.read(tun, 1281)
-        assert 0 < len(packet) <= 1280
-        assert packet[0] >> 4 == (4 if family == socket.AF_INET else 6)
-        assert packet.endswith(payload)
+        packet = read_expected_packet(tun, family, source, target, payload)
+        assert packet is not None, f"expected IPv{4 if family == socket.AF_INET else 6} UDP packet absent"
         assert os.write(tun, response(packet, family)) == len(packet)
         received, peer = client.recvfrom(1280)
         assert received == payload and peer[0] == target
