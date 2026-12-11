@@ -1,0 +1,85 @@
+name: macOS Swift and Rust Integration
+
+on:
+  push:
+    branches: [ci/macos-integration-checks]
+  pull_request:
+    branches: [sprint11/macos-integration]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      MULTIFLOW_RELAY_BIN: ${{ github.workspace }}/relay-checkpoint/Relay/multiflow-relay/target/debug/multiflow-relay
+    steps:
+      - name: Check out Swift checkpoint and CI workflow
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Rust checkpoint separately
+        uses: actions/checkout@v4
+        with:
+          ref: 0c98b3fb3bd28f5ca52cb9667c9a4b739e276ffd
+          path: relay-checkpoint
+          persist-credentials: false
+
+      - name: Verify toolchains and source checkpoints
+        run: |
+          test "$(git -C relay-checkpoint rev-parse HEAD)" = 0c98b3fb3bd28f5ca52cb9667c9a4b739e276ffd
+          xcodebuild -version
+          test "$(xcodebuild -version | head -1)" = 'Xcode 27.2'
+          rustc --version
+          cargo --version
+
+      - name: Test and build pinned Rust relay
+        working-directory: relay-checkpoint/Relay/multiflow-relay
+        run: |
+          cargo test --locked
+          cargo build --locked
+          test -x "$MULTIFLOW_RELAY_BIN"
+
+      - name: Point both Swift harnesses at the pinned binary
+        run: |
+          mkdir -p Relay/multiflow-relay/target/debug
+          ln -s "$MULTIFLOW_RELAY_BIN" Relay/multiflow-relay/target/debug/multiflow-relay
+          test -x Relay/multiflow-relay/target/debug/multiflow-relay
+          test "$(realpath Relay/multiflow-relay/target/debug/multiflow-relay)" = "$MULTIFLOW_RELAY_BIN"
+
+      - name: Run all Swift package tests
+        run: swift test --package-path Packages/MultiflowCore
+
+      - name: Run full macOS Xcode suite
+        run: |
+          xcodebuild test \
+            -project Multiflow.xcodeproj \
+            -scheme Multiflow \
+            -destination 'platform=macOS' \
+            -resultBundlePath "$RUNNER_TEMP/multiflow-integration.xcresult" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Inspect Xcode result counts
+        if: always()
+        run: |
+          bundle="$RUNNER_TEMP/multiflow-integration.xcresult"
+          test -d "$bundle"
+          xcrun xcresulttool get test-results summary --path "$bundle" > "$RUNNER_TEMP/multiflow-summary.json"
+          python3 - "$RUNNER_TEMP/multiflow-summary.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as source:
+              result = json.load(source)
+          passed = result.get("passedTests", 0)
+          failed = result.get("failedTests", 0)
+          skipped = result.get("skippedTests", 0)
+          print(f"Xcode tests: passed={passed} failed={failed} skipped={skipped}")
+          if result.get("result") != "Passed" or failed or skipped or passed < 29:
+              sys.exit("Xcode integration quality gate failed")
+          PY
