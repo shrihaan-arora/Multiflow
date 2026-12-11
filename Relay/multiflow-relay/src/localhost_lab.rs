@@ -581,6 +581,9 @@ impl LocalhostLab {
                     session.r2c_transport.abort_prepared(header.packet_sequence);
                 }
             }
+            if self.real_tun {
+                self.cancel();
+            }
         }
     }
 
@@ -707,6 +710,9 @@ impl LocalhostLab {
             if let Ok(frames) = retry_result {
                 for frame in frames {
                     self.send_prepared(session_id, frame);
+                    if self.terminated {
+                        return;
+                    }
                 }
             }
         }
@@ -1536,6 +1542,47 @@ mod tests {
             .r2c_transport
             .grant
             .is_none());
+    }
+
+    #[test]
+    fn real_mode_retry_socket_failure_stops_worker_and_clears_grant() {
+        let mut cfg = config(vec![assignment(FIRST, FIRST_V4, None)]);
+        cfg.localhost_packet_lab.as_mut().unwrap().mock_tun_worker = true;
+        let mut lab = LocalhostLab::new(cfg, signing_key(), Some(psk())).unwrap();
+        lab.real_tun = true; // Test real-mode lifecycle with deterministic mock device I/O.
+        let socket = client();
+        handshake(&mut lab, &socket, FIRST, Some(&psk()), None, None);
+        lab.server
+            .borrow_mut()
+            .prepare_r2c_packet(FIRST, &ipv4(REMOTE_V4, FIRST_V4), Instant::now())
+            .unwrap();
+        assert_eq!(
+            lab.server.borrow().sessions[&FIRST]
+                .r2c_transport
+                .pending_count(),
+            1
+        );
+        // An IPv4-bound UDP socket cannot send to this IPv6 peer.
+        lab.server
+            .borrow_mut()
+            .sessions
+            .get_mut(&FIRST)
+            .unwrap()
+            .observed_paths
+            .get_mut(&1)
+            .unwrap()
+            .peer = "[::1]:40000".parse().unwrap();
+        lab.retry_due(Instant::now() + crate::r2c_transport::RETRY_AFTER);
+        assert_eq!(lab.failed_sends, 1);
+        assert!(lab.terminated);
+        assert!(lab.bridge.is_cancelled());
+        assert!(lab.grants.borrow().is_empty());
+        assert_eq!(
+            lab.server.borrow().sessions[&FIRST]
+                .r2c_transport
+                .pending_count(),
+            0
+        );
     }
 
     #[test]
