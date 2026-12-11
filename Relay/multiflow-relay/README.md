@@ -2,6 +2,14 @@
 
 Standalone, authenticated UDP multipath relay written in Rust for Linux (`Ubuntu Server 24.04 LTS` `x86_64` and `arm64`) and macOS cross-language interoperability testing.
 
+## Linux TUN worker staging
+
+The disabled-by-default cancellable TUN worker and disposable namespace check are described in [LINUX_TUN_WORKER.md](LINUX_TUN_WORKER.md). The [Linux validation and release gates](SPRINT10_LINUX_VALIDATION.md) include an opt-in kernel TUN probe and rollback procedure. No live forwarding or system networking is enabled.
+
+## Loopback packet lab
+
+For unprivileged, authenticated IPv4/IPv6 DATA and R2C ACK round trips, see [LOCALHOST_LAB.md](LOCALHOST_LAB.md). This explicit config mode binds only to loopback and uses an in-memory echo device. It never opens TUN or enables routes, NAT, or public forwarding. The default benchmark serve path is unchanged.
+
 ## 1. Security & Provisioning Architecture
 
 - **Relay Identity Authentication:** Ed25519 identity signature (`Multiflow-Relay-Auth-v2`) bound to handshake transcript; clients pin the relay public key (`relay_identity_public_key_hex`) and verify its SHA-256 fingerprint (`relay_fingerprint`).
@@ -101,6 +109,22 @@ Because `/etc/multiflow` is `0700` owned by `multiflow:multiflow`, non-privilege
      ssh -T <SSH_USER>@<RELAY_IP> "rm -rf -- '<STAGE_DIR>'"
      ```
   > **Note:** Ordinary file deletion (`rm -f` / `rm -rf`) on SSD/APFS or Linux flash volumes does **not** guarantee physical erasure of underlying storage blocks due to wear leveling and copy-on-write snapshots. Prefer **Option A (`--psk-stdin`)** so plaintext PSK never lands on local disk.
+
+## Optional Linux TUN device foundation
+
+The relay continues to run as an authenticated UDP benchmark endpoint by default. To opt in to opening a Linux TUN device, add this field to the relay JSON configuration:
+
+```json
+"tun": { "name": "mf_tun0", "mtu": 1280 }
+```
+
+`check-config` validates the name (1–15 ASCII letters, digits, `_`, or `-`) and MTU (1280–65535) without opening the device. On `serve`, the relay opens `/dev/net/tun` with `IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL` (refusing to attach to an existing interface) only when `tun` is present. The process needs permission to open that device (typically `CAP_NET_ADMIN`); a missing device or denied permission fails startup with an error. The configured MTU is a packet I/O limit; this code does not set the kernel interface MTU. The module exposes validated IPv4/IPv6 packet reads and single-packet writes, but this foundation does **not** yet forward UDP payloads into TUN, read TUN packets in the serve loop, assign addresses, configure routes, enable forwarding, or change NAT/firewall settings. Do not add traffic routes to this device until the authenticated packet data plane is implemented.
+
+The unit tests use an in-memory packet I/O mock and require neither a TUN device nor elevated privileges.
+
+The opt-in packet forwarding coordinator remains a mock bridge until the bidirectional macOS wire and address contract is agreed. See [FORWARDING_CONTRACT.md](FORWARDING_CONTRACT.md) for the exact v2 fields, security gates, and remaining integration work.
+
+Sprint 3 adds an optional `"ip_forwarding_authorization": "verified_credential_only"` configuration gate. It requires an exact 32-byte PSK or an allowlisted Ed25519 client key and marks only verified sessions as eligible in the test harness. It does **not** enable live packet forwarding; default benchmark behavior is unchanged.
 
 ## 4. Operations: Upgrade, Rollback & Key Rotation
 
