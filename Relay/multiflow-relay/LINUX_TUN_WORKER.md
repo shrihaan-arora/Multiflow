@@ -32,6 +32,19 @@ The localhost lab also accepts `"linux_tun_worker": true` together with a top-le
 
 On close, expiry, or failed grant, the adapter revokes the permit, cancels forwarding, joins the worker, closes the TUN descriptor, and ends the lab. It never reassigns an address while the kernel TUN remains open. A new process and device are required for another owner. The normal `serve` benchmark path is unchanged. This is an integration experiment, not production forwarding: the static assignment must be coordinated out of band with the client, and no production address negotiation or worker restart policy exists.
 
+The ignored `localhost_lab::tests::namespace_real_udp_tun_udp_round_trip_and_revocation` test drives authenticated loopback R2C and C2R UDP through the actual Rust worker and a namespace-local kernel TUN. It creates only `mf_relay_lab` inside the namespace, assigns `10.77.0.1/32`, and routes only `10.77.0.2/32` inside that namespace. A namespace-local UDP socket receives the authenticated client packet and sends a reply; the test checks encrypted R2C DATA, ACK retirement, revocation, worker shutdown, and interface removal. This test does not cover IPv6 or a production client. It is ignored by normal Cargo runs.
+
+From the disposable Ubuntu VM, build as the ordinary user in an isolated project copy with `cargo test --locked --no-run`. Identify the printed unit-test executable, then run only the reviewed wrapper with explicit authorization and an authenticated sudo session:
+
+```sh
+cd /tmp/multiflow-relay-sprint13-fix
+sudo env MULTIFLOW_ALLOW_PRIVILEGED_NAMESPACE_TEST=YES \
+  bash scripts/verify_rust_udp_tun_namespace.sh \
+  "$PWD/target/debug/deps/<printed-test-executable>"
+```
+
+The wrapper requires Linux, root, `/dev/net/tun`, an absolute executable path, and the opt-in value. It snapshots host IPv4/IPv6 routes, creates a uniquely named namespace, enables only its loopback, and uses an EXIT trap to delete the namespace and compare host routes even when the test fails. SIGINT, SIGTERM, and SIGHUP trigger the same cleanup. It never changes host interfaces, routes, NAT, firewall, or listeners. Do not treat a build or mock test as proof that this privileged kernel test passed.
+
 ### Isolated Linux experiment plan (not executed)
 
 Use a disposable Linux VM with a recent kernel, `/dev/net/tun`, `iproute2`, Rust toolchain, and `CAP_NET_ADMIN` **inside a dedicated network namespace**. Keep the relay's UDP listener bound to `127.0.0.1` within that namespace, with a verified PSK or allowlisted identity and explicit, nonconflicting IPv4 `/32` and IPv6 `/128` test grants. Confirm the relay and test client agree on 1280-byte inner MTU and allowed path IDs. No public listener is needed.

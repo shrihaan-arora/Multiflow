@@ -311,6 +311,8 @@ mod tests {
     struct State {
         incoming: VecDeque<Vec<u8>>,
         written: Vec<Vec<u8>>,
+        write_attempts: usize,
+        packets_read: usize,
         fail_read: bool,
         block_write_once: bool,
         block_writes: bool,
@@ -326,6 +328,7 @@ mod tests {
                 .incoming
                 .pop_front()
                 .ok_or(io::ErrorKind::WouldBlock)?;
+            state.packets_read += 1;
             buf[..packet.len()].copy_from_slice(&packet);
             Ok(packet.len())
         }
@@ -333,6 +336,7 @@ mod tests {
     impl Write for MockIo {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let mut state = self.0.lock().unwrap();
+            state.write_attempts += 1;
             if state.block_writes || state.block_write_once {
                 state.block_write_once = false;
                 return Err(io::ErrorKind::WouldBlock.into());
@@ -544,18 +548,18 @@ mod tests {
             .enqueue_client_packet(SID, ip(CLIENT, REMOTE))
             .unwrap();
         assert!(bridge.drain_to_tun_once().unwrap());
-        thread::sleep(Duration::from_millis(5));
+        wait_until(|| state.lock().unwrap().write_attempts > 0);
         bridge.revoke_session(SID);
         bridge.authorize_session(SID).unwrap();
         state.lock().unwrap().block_writes = false;
-        thread::sleep(Duration::from_millis(5));
-        assert!(state.lock().unwrap().written.is_empty());
+        let replacement = ip(CLIENT, [8, 8, 8, 8]);
         bridge
-            .enqueue_client_packet(SID, ip(CLIENT, REMOTE))
+            .enqueue_client_packet(SID, replacement.clone())
             .unwrap();
         assert!(bridge.drain_to_tun_once().unwrap());
-        wait_until(|| state.lock().unwrap().written.len() == 1);
+        wait_until(|| !state.lock().unwrap().written.is_empty());
         worker.stop();
+        assert_eq!(state.lock().unwrap().written, vec![replacement]);
     }
 
     #[test]
@@ -572,7 +576,7 @@ mod tests {
         let (mut worker, mut channel) = TunWorker::spawn(device, 2).unwrap();
         channel.authorize_session(SID).unwrap();
         state.lock().unwrap().incoming.push_back(ip(REMOTE, CLIENT));
-        thread::sleep(Duration::from_millis(5));
+        wait_until(|| state.lock().unwrap().packets_read == 1);
         channel.revoke_session_with(SID, || state.lock().unwrap().incoming.clear());
         channel.authorize_session(SID).unwrap();
         assert_eq!(
@@ -580,6 +584,26 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         worker.stop();
+    }
+
+    #[test]
+    fn cancellation_discards_blocked_write_and_closes_worker() {
+        let (mut worker, mut bridge, state, _, _, _) = setup(1);
+        state.lock().unwrap().block_writes = true;
+        bridge
+            .enqueue_client_packet(SID, ip(CLIENT, REMOTE))
+            .unwrap();
+        assert!(bridge.drain_to_tun_once().unwrap());
+        wait_until(|| state.lock().unwrap().write_attempts > 0);
+        bridge.cancel();
+        worker.stop();
+        state.lock().unwrap().block_writes = false;
+        assert!(state.lock().unwrap().written.is_empty());
+        assert!(matches!(
+            bridge.enqueue_client_packet(SID, ip(CLIENT, REMOTE)),
+            Err(ForwardError::Cancelled)
+        ));
+        assert!(worker.fault().is_none());
     }
 
     #[cfg(target_os = "linux")]

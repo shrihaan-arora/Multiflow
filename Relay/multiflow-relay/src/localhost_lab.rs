@@ -780,6 +780,8 @@ mod tests {
     use crate::forwarding_integration_tests::{handshake_wire, handshake_wire_with_nonce};
     use crate::protocol::{encode_ack_payload, CipherContext, FLAG_ENCRYPTED, MAGIC, VERSION};
     use std::net::UdpSocket;
+    #[cfg(target_os = "linux")]
+    use std::process::Command;
 
     const FIRST: u64 = 0x1001;
     const SECOND: u64 = 0x1002;
@@ -970,6 +972,131 @@ mod tests {
                 .pending_count(),
             0
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn namespace_ip(args: &[&str]) {
+        assert!(Command::new("ip").args(args).status().unwrap().success());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn internet_checksum(bytes: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        for chunk in bytes.chunks(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]));
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn namespace_udp_packet(payload: &[u8]) -> Vec<u8> {
+        let len = 20 + 8 + payload.len();
+        let mut packet = vec![0u8; len];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&FIRST_V4);
+        packet[16..20].copy_from_slice(&[10, 77, 0, 1]);
+        let checksum = internet_checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+        packet[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&43991u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet[28..].copy_from_slice(payload);
+        packet
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires explicit opt-in, root, and a disposable Linux network namespace"]
+    fn namespace_real_udp_tun_udp_round_trip_and_revocation() {
+        assert_eq!(
+            std::env::var("MULTIFLOW_ALLOW_PRIVILEGED_NAMESPACE_TEST").as_deref(),
+            Ok("YES")
+        );
+        let mut cfg = config(vec![assignment(FIRST, FIRST_V4, None)]);
+        cfg.tun = Some(TunConfig {
+            name: "mf_relay_lab".into(),
+            mtu: 1280,
+        });
+        cfg.localhost_packet_lab.as_mut().unwrap().linux_tun_worker = true;
+        let mut lab = LocalhostLab::new(cfg, signing_key(), Some(psk())).unwrap();
+        namespace_ip(&["link", "set", "dev", "mf_relay_lab", "mtu", "1280"]);
+        namespace_ip(&["addr", "add", "10.77.0.1/32", "dev", "mf_relay_lab"]);
+        namespace_ip(&["link", "set", "dev", "mf_relay_lab", "up"]);
+        namespace_ip(&["route", "add", "10.77.0.2/32", "dev", "mf_relay_lab"]);
+
+        let inner = UdpSocket::bind("10.77.0.1:43991").unwrap();
+        inner
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let outer = client();
+        handshake(&mut lab, &outer, FIRST, Some(&psk()), None, None);
+        let payload = b"rust-tun-request";
+        let frame = client_wire(
+            &lab,
+            FIRST,
+            FrameType::Data,
+            &namespace_udp_packet(payload),
+            1,
+            1,
+            1,
+        );
+        outer.send_to(&frame, lab.local_addr()).unwrap();
+        lab.pump_once();
+        assert_eq!(recv(&outer).0.frame_type, FrameType::Ack);
+        let mut received = [0u8; 1280];
+        let (len, peer) = inner.recv_from(&mut received).unwrap();
+        assert_eq!(&received[..len], payload);
+        inner.send_to(b"rust-tun-response", peer).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (header, wire) = loop {
+            assert!(
+                Instant::now() < deadline,
+                "real TUN return packet was absent"
+            );
+            lab.pump_once();
+            if let Ok((len, _)) = outer.recv_from(&mut received) {
+                let wire = received[..len].to_vec();
+                let header = FrameHeader::parse(&wire).unwrap();
+                if header.frame_type == FrameType::Data {
+                    break (header, wire);
+                }
+            }
+        };
+        let (_, packet) = lab.server.borrow().sessions[&FIRST]
+            .r2c
+            .open_frame(&wire)
+            .unwrap();
+        assert_eq!(&packet[12..16], &[10, 77, 0, 1]);
+        assert_eq!(&packet[16..20], &FIRST_V4);
+        assert!(packet.ends_with(b"rust-tun-response"));
+        ack_data(&mut lab, &outer, FIRST, &header, 2);
+
+        let close = client_wire(
+            &lab,
+            FIRST,
+            FrameType::Control,
+            &[0, 1, 0, 0, 0, 0, 0, 0],
+            3,
+            0,
+            0,
+        );
+        outer.send_to(&close, lab.local_addr()).unwrap();
+        lab.pump_once();
+        assert_eq!(recv(&outer).0.frame_type, FrameType::Ack);
+        assert!(lab.terminated);
+        assert!(lab.grants.borrow().is_empty());
+        assert!(!Command::new("ip")
+            .args(["link", "show", "dev", "mf_relay_lab"])
+            .status()
+            .unwrap()
+            .success());
     }
 
     #[test]
