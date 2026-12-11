@@ -30,6 +30,8 @@ private final class MockTunnelConfigurationHandle: TunnelConfigurationHandling {
         statusHandler?(newStatus)
     }
 
+    func startTunnel() throws {}
+
     func stopTunnel() {
         stopCallCount += 1
     }

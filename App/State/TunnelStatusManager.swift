@@ -34,6 +34,7 @@ public protocol TunnelConfigurationHandling: AnyObject {
     var localizedDescription: String? { get }
     var connectionStatus: NEVPNStatus { get }
     func observeStatusChanges(handler: @escaping @MainActor (NEVPNStatus) -> Void) -> NSObjectProtocol?
+    func startTunnel() throws
     func stopTunnel()
 }
 
@@ -68,6 +69,10 @@ private final class SystemTunnelConfigurationHandle: TunnelConfigurationHandling
                 handler(newStatus)
             }
         }
+    }
+
+    func startTunnel() throws {
+        try manager.connection.startVPNTunnel()
     }
 
     func stopTunnel() {
@@ -170,6 +175,23 @@ public final class TunnelStatusManager {
 
     public func stopIfActive() {
         safeDisconnect()
+    }
+
+    public func requestTunnelStart() {
+        guard let activeHandle else {
+            status = .notConfigured
+            statusDetail = "Cannot start tunnel: no VPN profile installed"
+            return
+        }
+        do {
+            try activeHandle.startTunnel()
+            statusDetail = "Tunnel start requested"
+        } catch {
+            lastRefreshError = error.localizedDescription
+            refreshFailureCount += 1
+            status = .provisioningBlocked(error.localizedDescription)
+            statusDetail = "Tunnel start failed: \(error.localizedDescription)"
+        }
     }
 
     public func safeDisconnect() {

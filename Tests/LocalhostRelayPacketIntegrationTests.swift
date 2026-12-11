@@ -506,6 +506,60 @@ final class LocalhostRelayPacketIntegrationTests: XCTestCase {
         await adapter.close()
     }
 
+    func testMeteredUSBConsentEnforcementAgainstRealRustLab() async throws {
+        let harness = try await StartedRustLab.launch(mockTunWorker: true)
+        defer { harness.stop() }
+
+        let meteredConfig = TransportConfiguration(
+            mode: .remoteRelayUDP,
+            schedulingMode: .latencyWeightedAggregate,
+            maxPayloadPerFrame: 1280,
+            relayIdentityPublicKey: harness.pinnedPub,
+            requireRelayAuthentication: true,
+            preSharedKey: harness.pskData,
+            allowMeteredPaths: true
+        )
+        let client = TransportClient(configuration: meteredConfig, origin: .remoteRelayInterfacePinned, relay: nil)
+        let meteredPath = InterfacePinnedUDPPath(
+            pathId: 1,
+            label: "Simulated Metered USB",
+            interfaceName: "lo0",
+            isMetered: true,
+            relayHost: "127.0.0.1",
+            relayPort: harness.port
+        )
+        try await meteredPath.connect(timeoutSeconds: 3.0)
+        await client.registerPath(meteredPath)
+
+        // With allowMeteredUSB = false, a metered-only path must fail closed (noConsentedPaths).
+        let adapter = MultiflowPacketTransportAdapter(
+            transportClient: client,
+            consentPolicy: TransportPathConsentPolicy(allowWiFi: true, allowMeteredUSB: false)
+        )
+        let validator = PacketValidator(maxPacketBytes: 1280)
+        let packet = try validator.validate(
+            Self.sampleIPv4Packet(src: [10, 77, 0, 2], dst: [198, 51, 100, 40], payload: Data("usb-consent".utf8))
+        )
+
+        do {
+            try await adapter.sendPacket(packet)
+            XCTFail("Expected noConsentedPaths when only metered path exists and allowMeteredUSB is false")
+        } catch let err as PacketTransportAdapterError {
+            XCTAssertEqual(err, .noConsentedPaths)
+        }
+
+        // Enabling opt-in metered USB consent permits round trip over the real Rust mock-TUN relay.
+        await adapter.updateConsentPolicy(TransportPathConsentPolicy(allowWiFi: false, allowMeteredUSB: true))
+        let sessionId = try await client.establishSession()
+        await adapter.attachLiveSession()
+        try await adapter.assignInnerAddresses(try InnerAddressAssignment.localhostLab(sessionId: sessionId))
+
+        try await adapter.sendPacket(packet)
+        let rx = try await Self.receiveWithTimeout(adapter: adapter, timeoutSeconds: 3.0)
+        XCTAssertEqual(Array(rx[16..<20]), [10, 77, 0, 2])
+        await adapter.close()
+    }
+
     // MARK: - Helpers
 
     private struct StartedRustLab {

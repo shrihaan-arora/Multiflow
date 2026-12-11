@@ -306,10 +306,16 @@ final class TunnelNetworkSettingsAndAddressTests: XCTestCase {
             var connectionStatus: NEVPNStatus = .connecting
             var observerHandler: (@MainActor (NEVPNStatus) -> Void)?
             var stopCalled = false
+            var startCalled = false
+            var startError: Error?
 
             func observeStatusChanges(handler: @escaping @MainActor (NEVPNStatus) -> Void) -> NSObjectProtocol? {
                 observerHandler = handler
                 return nil
+            }
+            func startTunnel() throws {
+                startCalled = true
+                if let startError { throw startError }
             }
             func stopTunnel() { stopCalled = true }
         }
@@ -330,6 +336,18 @@ final class TunnelNetworkSettingsAndAddressTests: XCTestCase {
         XCTAssertEqual(manager.status, .connected)
         XCTAssertTrue(manager.isTunnelActive)
         XCTAssertTrue(manager.canDisconnectTunnel)
+
+        // Testable start/failure handling without activating live VPN
+        manager.requestTunnelStart()
+        XCTAssertTrue(handle.startCalled)
+
+        struct StartBlockedError: LocalizedError {
+            var errorDescription: String? { "Missing VPN entitlement" }
+        }
+        handle.startError = StartBlockedError()
+        manager.requestTunnelStart()
+        XCTAssertEqual(manager.status, .provisioningBlocked("Missing VPN entitlement"))
+        XCTAssertEqual(manager.refreshFailureCount, 1)
     }
 
     // MARK: - Helpers
