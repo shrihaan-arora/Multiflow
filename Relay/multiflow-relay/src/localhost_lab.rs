@@ -1,5 +1,5 @@
 //! Explicit loopback-only packet lab. Uses the real UDP, session, AEAD, replay,
-//! forwarder, and R2C paths with an in-memory IP echo device. Never opens TUN.
+//! forwarder, and R2C paths. Real TUN is a Linux-only, loopback-only opt-in.
 
 use crate::packet_forwarder::{
     ForwardingAuthPolicy, ForwardingConfig, PacketForwarder, PacketTransport, PacketTun,
@@ -72,6 +72,8 @@ pub(crate) struct LabConfig {
     assignments: Vec<LabAssignment>,
     #[serde(default)]
     mock_tun_worker: bool,
+    #[serde(default)]
+    linux_tun_worker: bool,
     #[serde(default = "default_queue_packets")]
     max_queue_packets: usize,
     #[serde(default = "default_queue_bytes")]
@@ -87,8 +89,20 @@ impl LabConfig {
         if !bind.ip().is_loopback() {
             return Err("localhost lab may bind only to loopback".into());
         }
-        if relay.tun.is_some() {
-            return Err("localhost lab cannot open a TUN device".into());
+        if self.linux_tun_worker {
+            if let Some(tun) = &relay.tun {
+                tun.validate()?;
+            }
+            if !cfg!(target_os = "linux")
+                || self.mock_tun_worker
+                || self.assignments.len() != 1
+                || self.assignments[0].session_id.is_none()
+                || relay.tun.as_ref().is_none_or(|tun| tun.mtu != 1280)
+            {
+                return Err("Linux TUN lab requires Linux, one fixed assignment, a 1280-byte TUN, and no mock worker".into());
+            }
+        } else if relay.tun.is_some() {
+            return Err("localhost lab cannot open a TUN device without linux_tun_worker".into());
         }
         if relay.ip_forwarding_authorization != ForwardingAuthPolicy::VerifiedCredentialOnly {
             return Err(
@@ -235,6 +249,8 @@ enum LabTun {
         channel: ChannelTun,
         state: Arc<Mutex<MockWorkerState>>,
     },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Linux(ChannelTun),
 }
 
 impl PacketTun for LabTun {
@@ -242,6 +258,7 @@ impl PacketTun for LabTun {
         match self {
             Self::Echo(tun) => tun.read_packet(),
             Self::Worker { channel, .. } => channel.read_packet(),
+            Self::Linux(channel) => channel.read_packet(),
         }
     }
 
@@ -249,6 +266,7 @@ impl PacketTun for LabTun {
         match self {
             Self::Echo(tun) => tun.write_packet(packet),
             Self::Worker { channel, .. } => channel.write_packet(packet),
+            Self::Linux(channel) => channel.write_packet(packet),
         }
     }
 
@@ -256,14 +274,16 @@ impl PacketTun for LabTun {
         match self {
             Self::Echo(tun) => tun.write_packet_for_session(session_id, packet),
             Self::Worker { channel, .. } => channel.write_packet_for_session(session_id, packet),
+            Self::Linux(channel) => channel.write_packet_for_session(session_id, packet),
         }
     }
 
     fn authorize_session(&mut self, session_id: u64) -> io::Result<()> {
-        if let Self::Worker { channel, .. } = self {
-            channel.authorize_session(session_id)
-        } else {
-            Ok(())
+        match self {
+            Self::Worker { channel, .. } | Self::Linux(channel) => {
+                channel.authorize_session(session_id)
+            }
+            Self::Echo(_) => Ok(()),
         }
     }
 
@@ -274,12 +294,15 @@ impl PacketTun for LabTun {
                 state.packets.clear();
                 state.bytes = 0;
             });
+        } else if let Self::Linux(channel) = self {
+            channel.revoke_session(session_id);
         }
     }
 
     fn cancel(&mut self) {
-        if let Self::Worker { channel, .. } = self {
-            channel.cancel();
+        match self {
+            Self::Worker { channel, .. } | Self::Linux(channel) => channel.cancel(),
+            Self::Echo(_) => {}
         }
     }
 }
@@ -354,6 +377,9 @@ pub(crate) struct LocalhostLab {
     grants: Rc<RefCell<HashMap<u64, AddressGrant>>>,
     dropped_packets: u64,
     failed_sends: u64,
+    real_tun: bool,
+    ever_granted: bool,
+    terminated: bool,
 }
 
 impl LocalhostLab {
@@ -388,7 +414,30 @@ impl LocalhostLab {
             max_queue_packets: lab_config.max_queue_packets,
             max_queue_bytes: lab_config.max_queue_bytes,
         };
-        let (worker, tun) = if lab_config.mock_tun_worker {
+        let (worker, tun) = if lab_config.linux_tun_worker {
+            #[cfg(target_os = "linux")]
+            {
+                let current_net = std::fs::read_link("/proc/self/ns/net").map_err(|error| {
+                    format!("cannot inspect current network namespace: {error}")
+                })?;
+                let init_net = std::fs::read_link("/proc/1/ns/net").map_err(|error| {
+                    format!("cannot inspect initial network namespace: {error}")
+                })?;
+                if current_net == init_net {
+                    return Err("Linux TUN lab requires a dedicated network namespace".into());
+                }
+                let (worker, channel) = TunWorker::open_linux(
+                    config.tun.as_ref().expect("validated Linux TUN config"),
+                    lab_config.max_queue_packets,
+                )
+                .map_err(|error| error.to_string())?;
+                (Some(worker), LabTun::Linux(channel))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err("Linux TUN worker is unavailable on this platform".into());
+            }
+        } else if lab_config.mock_tun_worker {
             let state = Arc::new(Mutex::new(MockWorkerState {
                 packets: VecDeque::new(),
                 bytes: 0,
@@ -435,6 +484,9 @@ impl LocalhostLab {
             grants,
             dropped_packets: 0,
             failed_sends: 0,
+            real_tun: lab_config.linux_tun_worker,
+            ever_granted: false,
+            terminated: false,
         })
     }
 
@@ -572,11 +624,17 @@ impl LocalhostLab {
                                     );
                                     accepted =
                                         self.bridge.authorize_session(header.session_id).is_ok();
+                                    if accepted {
+                                        self.ever_granted = true;
+                                    }
                                 }
                                 if !accepted {
                                     self.bridge.revoke_session(header.session_id);
                                     self.grants.borrow_mut().remove(&header.session_id);
                                     self.server.borrow_mut().sessions.remove(&header.session_id);
+                                    if self.real_tun {
+                                        self.cancel();
+                                    }
                                 }
                             }
                         }
@@ -597,10 +655,16 @@ impl LocalhostLab {
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
                 ) => {}
-            Err(error) => self.server.borrow().log_json(
-                "socket_error",
-                serde_json::json!({ "error": error.to_string() }),
-            ),
+            Err(error) => {
+                self.server.borrow().log_json(
+                    "socket_error",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                if self.real_tun {
+                    self.cancel();
+                    return;
+                }
+            }
         }
         let now = Instant::now();
         let mut completed = Vec::new();
@@ -620,6 +684,12 @@ impl LocalhostLab {
         for id in revoked {
             self.bridge.revoke_session(id);
             self.grants.borrow_mut().remove(&id);
+        }
+        // Kernel-owned unread packets cannot be attributed after address reuse.
+        // End the real-TUN lab before accepting another session.
+        if self.real_tun && self.ever_granted && self.grants.borrow().is_empty() {
+            self.cancel();
+            return;
         }
         self.retry_due(now);
     }
@@ -643,6 +713,7 @@ impl LocalhostLab {
     }
 
     fn cancel(&mut self) {
+        self.terminated = true;
         self.bridge.cancel();
         if let Some(worker) = &mut self.worker {
             worker.stop();
@@ -671,7 +742,7 @@ pub(crate) fn run(config: RelayConfig, signing_key: SigningKey, psk: Option<Vec<
     );
     let mut last_metrics = Instant::now();
     let metrics_period = Duration::from_secs(config.metrics_interval_seconds.max(1));
-    while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+    while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) && !lab.terminated {
         lab.pump_once();
         let now = Instant::now();
         if now.saturating_duration_since(last_metrics) >= metrics_period {
@@ -736,6 +807,7 @@ mod tests {
             localhost_packet_lab: Some(LabConfig {
                 assignments,
                 mock_tun_worker: false,
+                linux_tun_worker: false,
                 max_queue_packets: MAX_LAB_QUEUE_PACKETS,
                 max_queue_bytes: MAX_LAB_QUEUE_BYTES,
             }),
@@ -1374,6 +1446,70 @@ mod tests {
             .assignments
             .push(assignment(SECOND, FIRST_V4, None));
         assert!(LocalhostLab::new(duplicate, signing_key(), Some(psk())).is_err());
+    }
+
+    #[test]
+    fn real_tun_lab_requires_explicit_single_owner_and_loopback() {
+        let mut config = config(vec![assignment(FIRST, FIRST_V4, None)]);
+        config.tun = Some(TunConfig {
+            name: "mf_lab".into(),
+            mtu: 1280,
+        });
+        config
+            .localhost_packet_lab
+            .as_mut()
+            .unwrap()
+            .linux_tun_worker = true;
+        assert_eq!(
+            config
+                .localhost_packet_lab
+                .as_ref()
+                .unwrap()
+                .validate(&config)
+                .is_ok(),
+            cfg!(target_os = "linux")
+        );
+        let mut public = config.clone();
+        public.bind_address = "0.0.0.0:0".into();
+        assert!(public
+            .localhost_packet_lab
+            .as_ref()
+            .unwrap()
+            .validate(&public)
+            .is_err());
+        let mut conflicting = config.clone();
+        conflicting
+            .localhost_packet_lab
+            .as_mut()
+            .unwrap()
+            .mock_tun_worker = true;
+        assert!(conflicting
+            .localhost_packet_lab
+            .as_ref()
+            .unwrap()
+            .validate(&conflicting)
+            .is_err());
+        let mut dynamic = config.clone();
+        dynamic.localhost_packet_lab.as_mut().unwrap().assignments[0].session_id = None;
+        assert!(dynamic
+            .localhost_packet_lab
+            .as_ref()
+            .unwrap()
+            .validate(&dynamic)
+            .is_err());
+        let mut multiple = config.clone();
+        multiple
+            .localhost_packet_lab
+            .as_mut()
+            .unwrap()
+            .assignments
+            .push(assignment(SECOND, SECOND_V4, None));
+        assert!(multiple
+            .localhost_packet_lab
+            .as_ref()
+            .unwrap()
+            .validate(&multiple)
+            .is_err());
     }
 
     #[test]
