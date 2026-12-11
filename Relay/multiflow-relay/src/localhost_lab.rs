@@ -1640,6 +1640,38 @@ mod tests {
     }
 
     #[test]
+    fn mock_worker_real_lifecycle_stops_before_address_reassignment() {
+        let mut cfg = config(vec![assignment(FIRST, FIRST_V4, None)]);
+        cfg.localhost_packet_lab.as_mut().unwrap().mock_tun_worker = true;
+        let mut lab = LocalhostLab::new(cfg, signing_key(), Some(psk())).unwrap();
+        lab.real_tun = true; // Exercise the real adapter's revocation lifecycle on mock I/O.
+        let socket = client();
+        handshake(&mut lab, &socket, FIRST, Some(&psk()), None, None);
+        lab.bridge
+            .enqueue_client_packet(FIRST, ipv4(FIRST_V4, REMOTE_V4))
+            .unwrap();
+        assert_eq!(lab.bridge.queued_packets(), 1);
+
+        let close = client_wire(
+            &lab,
+            FIRST,
+            FrameType::Control,
+            &[0, 1, 0, 0, 0, 0, 0, 0],
+            1,
+            0,
+            0,
+        );
+        socket.send_to(&close, lab.local_addr()).unwrap();
+        lab.pump_once();
+        assert_eq!(recv(&socket).0.frame_type, FrameType::Ack);
+        assert!(lab.terminated);
+        assert!(lab.bridge.is_cancelled());
+        assert_eq!(lab.bridge.queued_packets(), 0);
+        assert!(lab.grants.borrow().is_empty());
+        assert!(lab.bridge.authorize_session(FIRST).is_err());
+    }
+
+    #[test]
     fn loopback_lab_isolates_two_allowlisted_sessions_and_bounds_queues() {
         let first_key = SigningKey::from_bytes(&[0x71; 32]);
         let second_key = SigningKey::from_bytes(&[0x72; 32]);
