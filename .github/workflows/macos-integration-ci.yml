@@ -53,9 +53,12 @@ jobs:
           test "$(realpath Relay/multiflow-relay/target/debug/multiflow-relay)" = "$MULTIFLOW_RELAY_BIN"
 
       - name: Run all Swift package tests
+        id: swift_package
         run: swift test --package-path Packages/MultiflowCore
 
       - name: Run full macOS Xcode suite
+        # Collect Xcode results even when a package test fails; the job still fails.
+        if: ${{ success() || steps.swift_package.outcome == 'failure' }}
         run: |
           # xcodebuild passes TEST_RUNNER_* into XCTest with the prefix stripped.
           export TEST_RUNNER_MULTIFLOW_RELAY_BIN="$MULTIFLOW_RELAY_BIN"
