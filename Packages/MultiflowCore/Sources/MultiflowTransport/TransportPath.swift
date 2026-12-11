@@ -363,6 +363,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
 
     private var pendingAckContinuations: [UInt64: CheckedContinuation<Data, Error>] = [:]
     private var pendingHandshakeContinuation: CheckedContinuation<Data, Error>?
+    private var inboundDatagramHandler: (@Sendable (Data, UInt8) async -> Void)?
     private var isReceiveLoopRunning = false
     private let queue = DispatchQueue(label: "com.multiflow.transport.udp", qos: .userInitiated)
 
@@ -452,6 +453,17 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         osBindingConfirmed = true
         health = .active
         startReceiveLoop(on: conn)
+    }
+
+    public func setInboundDatagramHandler(_ handler: (@Sendable (Data, UInt8) async -> Void)?) {
+        inboundDatagramHandler = handler
+    }
+
+    public func sendRawDatagram(_ wireFrame: Data) async throws {
+        guard let conn = connection, health != .disconnected else {
+            throw TransportPathError.pathDisconnected("UDP path \(interfaceName) not connected")
+        }
+        try await sendDatagram(wireFrame, over: conn)
     }
 
     public func setConnected(_ connected: Bool) async {
@@ -614,6 +626,14 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             let ackedPktSeq = data.readBigEndianUInt64(at: 24)
             if let cont = pendingAckContinuations.removeValue(forKey: ackedPktSeq) {
                 cont.resume(returning: data)
+            }
+            return
+        }
+
+        if let handler = inboundDatagramHandler {
+            let pid = pathId
+            Task {
+                await handler(data, pid)
             }
         }
     }
