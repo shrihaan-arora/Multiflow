@@ -456,7 +456,7 @@ impl RelayServer {
             return HandshakeStatusCode::ReplayedNonce;
         }
         if self.seen_handshakes.len() >= 4096 {
-            self.seen_handshakes.clear();
+            return HandshakeStatusCode::CapacityExceeded;
         }
         self.seen_handshakes.insert(init.client_nonce, now);
 
@@ -1089,6 +1089,45 @@ mod tests {
         assert!(!rw.check_and_mark(5));
         assert!(rw.check_and_mark(300));
         assert!(!rw.check_and_mark(10));
+    }
+
+    #[test]
+    fn handshake_nonce_cache_capacity_never_reopens_replay_window() {
+        let cfg = RelayConfig::default();
+        let signing = SigningKey::from_bytes(&[0x55u8; 32]);
+        let mut srv = RelayServer::new(cfg, signing, Some(vec![0x99; 32])).unwrap();
+        let now = Instant::now();
+        let nonce = [0x42; 16];
+        srv.seen_handshakes.insert(nonce, now);
+        for value in 0..4095u16 {
+            srv.seen_handshakes
+                .insert(value.to_be_bytes().repeat(8).try_into().unwrap(), now);
+        }
+        assert_eq!(srv.seen_handshakes.len(), 4096);
+        let init = HandshakeInit {
+            session_id: 7,
+            timestamp_ms: unix_now_ms(),
+            client_nonce: nonce,
+            client_ephemeral_pub: [0; 32],
+            client_identity_pub: [0; 32],
+            client_signature: [0; 64],
+            psk_mac_tag: [0; 32],
+        };
+        assert_eq!(
+            srv.validate_handshake_init(&init, now),
+            HandshakeStatusCode::ReplayedNonce
+        );
+        assert_eq!(srv.seen_handshakes.len(), 4096);
+
+        let fresh = HandshakeInit {
+            client_nonce: [0x43; 16],
+            ..init
+        };
+        assert_eq!(
+            srv.validate_handshake_init(&fresh, now),
+            HandshakeStatusCode::CapacityExceeded
+        );
+        assert_eq!(srv.seen_handshakes.len(), 4096);
     }
 
     #[test]
