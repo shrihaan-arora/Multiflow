@@ -64,8 +64,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         _ messageData: Data,
         completionHandler: ((Data?) -> Void)?
     ) {
-        let message = String(data: messageData, encoding: .utf8) ?? ""
-        Self.logger.debug("handleAppMessage received: \(message, privacy: .public)")
+        Self.logger.debug("handleAppMessage received bytes=\(messageData.count, privacy: .public)")
         nonisolated(unsafe) let reply = completionHandler
         let coordinator = self.coordinator
         Task {

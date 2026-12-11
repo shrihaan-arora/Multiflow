@@ -1,5 +1,6 @@
 import XCTest
 import CryptoKit
+import Network
 @testable import MultiflowTransport
 
 /// Milestone 16.1 & 16.2 verification suite covering failure/recovery loss separation,
@@ -197,5 +198,58 @@ final class ReliabilityAndSchedulerEdgeTests: XCTestCase {
         // 3. Recovering path uses cautious ramp weight < active path
         let recovering = TransportPathMetrics(pathId: 2, label: "Rec", interfaceName: "en5", isMetered: false, health: .recovering, minRTTMilliseconds: 20, ewmaRTTMilliseconds: 20, congestionWindow: 4, observedThroughputBytesPerSecond: 2_000_000)
         XCTAssertGreaterThan(asymScheduler.pathScore(sym1, fastestRTT: 20, configuration: config), asymScheduler.pathScore(recovering, fastestRTT: 20, configuration: config) * 2.0)
+    }
+
+    func testInterfacePinnedUDPPathConcurrentTimeoutWaveDoesNotPrematurelyFail() async throws {
+        // Bind a UDP socket on 127.0.0.1 and do not reply so ACKs time out cleanly.
+        let blackhole = try NWListener(using: .udp, on: .any)
+        blackhole.newConnectionHandler = { conn in conn.cancel() }
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let queue = DispatchQueue(label: "com.multiflow.test.blackhole")
+            blackhole.stateUpdateHandler = { state in
+                if case .ready = state, let p = blackhole.port?.rawValue {
+                    continuation.resume(returning: p)
+                } else if case .failed(let err) = state {
+                    continuation.resume(throwing: err)
+                }
+            }
+            blackhole.start(queue: queue)
+        }
+        defer { blackhole.cancel() }
+
+        let path = InterfacePinnedUDPPath(
+            pathId: 1,
+            label: "Wave Test",
+            interfaceName: "lo0",
+            isMetered: false,
+            relayHost: "127.0.0.1",
+            relayPort: port
+        )
+        try await path.connect(timeoutSeconds: 2.0)
+
+        // Wave 1: 4 concurrent timeouts in one burst count as 1 wave failure (.degraded, NOT .failed).
+        await withTaskGroup(of: Void.self) { group in
+            for seq in UInt64(1)...4 {
+                group.addTask {
+                    _ = await path.transmit(wireFrame: Data([0x4d, 0x46, 0x02, 0x01]), packetSequence: seq, forwardToRelay: nil)
+                }
+            }
+        }
+        let afterWave1 = await path.currentMetrics()
+        XCTAssertEqual(afterWave1.consecutiveFailures, 1)
+        XCTAssertEqual(afterWave1.health, .degraded)
+
+        // Wave 2 and Wave 3 (>100ms apart) still transition to .failed once consecutiveFailures reaches 3.
+        _ = await path.transmit(wireFrame: Data([0x4d, 0x46, 0x02, 0x01]), packetSequence: 5, forwardToRelay: nil)
+        let afterWave2 = await path.currentMetrics()
+        XCTAssertEqual(afterWave2.consecutiveFailures, 2)
+        XCTAssertEqual(afterWave2.health, .degraded)
+
+        _ = await path.transmit(wireFrame: Data([0x4d, 0x46, 0x02, 0x01]), packetSequence: 6, forwardToRelay: nil)
+        let afterWave3 = await path.currentMetrics()
+        XCTAssertEqual(afterWave3.consecutiveFailures, 3)
+        XCTAssertEqual(afterWave3.health, .failed)
+
+        await path.close()
     }
 }

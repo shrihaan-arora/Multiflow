@@ -352,6 +352,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
     private var lastRTTMs: Double?
     private var cwnd: Int = 24
     private var consecutiveFailures: Int = 0
+    private var lastFailureWaveAt: ContinuousClock.Instant?
     private var framesSent: UInt64 = 0
     private var framesDelivered: UInt64 = 0
     private var framesDropped: UInt64 = 0
@@ -552,6 +553,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             framesDelivered += 1
             bytesDelivered += UInt64(wireFrame.count)
             consecutiveFailures = 0
+            lastFailureWaveAt = nil
             cwnd = min(64, cwnd + 1)
             lastActivityAt = Date()
             health = .active
@@ -566,8 +568,13 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             return .delivered(ackWireData: ack, rttMilliseconds: rttMs)
         } catch {
             framesDropped += 1
-            consecutiveFailures += 1
-            cwnd = max(2, cwnd / 2)
+            let now = clock.now
+            let isNewWave = lastFailureWaveAt.map { $0.duration(to: now) >= .milliseconds(100) } ?? true
+            if isNewWave {
+                consecutiveFailures += 1
+                cwnd = max(2, cwnd / 2)
+                lastFailureWaveAt = now
+            }
             health = consecutiveFailures >= 3 ? .failed : .degraded
             return .droppedInTransit(reason: error.localizedDescription)
         }
