@@ -383,7 +383,7 @@ public actor TransportClient {
                 if selected.isEmpty {
                     let hasAnyUsable = projectedMetrics.contains {
                         ($0.health == .active || $0.health == .degraded || $0.health == .recovering || $0.health == .congested) &&
-                        (!$0.isMetered || configuration.allowMeteredPaths)
+                        (!$0.isMetered || (configuration.allowMeteredPaths && configuration.schedulingMode != .unmeteredPrimaryOnly))
                     }
                     if !hasAnyUsable {
                         recoveryStateLabel = "Failed — no eligible paths"

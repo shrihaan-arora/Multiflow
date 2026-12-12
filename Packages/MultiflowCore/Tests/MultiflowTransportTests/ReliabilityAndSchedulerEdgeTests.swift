@@ -252,4 +252,147 @@ final class ReliabilityAndSchedulerEdgeTests: XCTestCase {
 
         await path.close()
     }
+
+    func testInterfacePinnedUDPPathImmediateAckDuplicateAckAndShutdownHealthPreservation() async throws {
+        let blackhole = try NWListener(using: .udp, on: .any)
+        blackhole.newConnectionHandler = { conn in conn.cancel() }
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let queue = DispatchQueue(label: "com.multiflow.test.ackrace")
+            blackhole.stateUpdateHandler = { state in
+                if case .ready = state, let p = blackhole.port?.rawValue {
+                    continuation.resume(returning: p)
+                } else if case .failed(let err) = state {
+                    continuation.resume(throwing: err)
+                }
+            }
+            blackhole.start(queue: queue)
+        }
+        defer { blackhole.cancel() }
+
+        let path = InterfacePinnedUDPPath(
+            pathId: 1,
+            label: "Immediate ACK Test",
+            interfaceName: "lo0",
+            isMetered: false,
+            relayHost: "127.0.0.1",
+            relayPort: port
+        )
+        try await path.connect(timeoutSeconds: 2.0)
+
+        // Build a minimal v2 ACK header (40 bytes) with magic 0x4d46, type .ack (3), streamSequence=77 at [24..31].
+        var ackWire = Data(count: FrameHeader.wireSize)
+        ackWire[0] = 0x4d
+        ackWire[1] = 0x46
+        ackWire[2] = 2
+        ackWire[3] = FrameType.ack.rawValue
+        for i in 0..<8 {
+            ackWire[24 + i] = UInt8((UInt64(77) >> ((7 - i) * 8)) & 0xFF)
+        }
+
+        let txTask = Task {
+            await path.transmit(wireFrame: Data([0x4d, 0x46, 0x02, 0x01]), packetSequence: 77, forwardToRelay: nil)
+        }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        await path.handleIncomingDatagram(ackWire)
+        // Duplicate/late ACK must be safely ignored without double-resuming.
+        await path.handleIncomingDatagram(ackWire)
+
+        let outcome = await txTask.value
+        if case .delivered = outcome {} else {
+            XCTFail("Expected .delivered for immediate ACK, got \(outcome)")
+        }
+
+        // Shutdown while transmit is suspended must keep health == .disconnected (never .degraded/.failed).
+        let pendingTx = Task {
+            await path.transmit(wireFrame: Data([0x4d, 0x46, 0x02, 0x01]), packetSequence: 88, forwardToRelay: nil)
+        }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        await path.close()
+        let shutdownOutcome = await pendingTx.value
+        if case .pathDisconnected = shutdownOutcome {} else {
+            XCTFail("Expected .pathDisconnected on close, got \(shutdownOutcome)")
+        }
+        let postCloseMetrics = await path.currentMetrics()
+        XCTAssertEqual(postCloseMetrics.health, .disconnected)
+    }
+
+    func testInterfacePinnedUDPPathReconnectResetsFailureWaveWindow() async throws {
+        let blackhole = try NWListener(using: .udp, on: .any)
+        blackhole.newConnectionHandler = { conn in conn.cancel() }
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let queue = DispatchQueue(label: "com.multiflow.test.reconnectwave")
+            blackhole.stateUpdateHandler = { state in
+                if case .ready = state, let p = blackhole.port?.rawValue {
+                    continuation.resume(returning: p)
+                } else if case .failed(let err) = state {
+                    continuation.resume(throwing: err)
+                }
+            }
+            blackhole.start(queue: queue)
+        }
+        defer { blackhole.cancel() }
+
+        let path = InterfacePinnedUDPPath(
+            pathId: 1,
+            label: "Reconnect Wave Test",
+            interfaceName: "lo0",
+            isMetered: false,
+            relayHost: "127.0.0.1",
+            relayPort: port
+        )
+        try await path.connect(timeoutSeconds: 2.0)
+
+        _ = await path.transmit(wireFrame: Data([0x4d, 0x46, 0x02, 0x01]), packetSequence: 1, forwardToRelay: nil)
+        let afterFail1 = await path.currentMetrics()
+        XCTAssertEqual(afterFail1.consecutiveFailures, 1)
+
+        // Immediately disconnect and reconnect within <100ms; stale lastFailureWaveAt must be cleared.
+        await path.setConnected(false)
+        await path.setConnected(true)
+        _ = await path.transmit(wireFrame: Data([0x4d, 0x46, 0x02, 0x01]), packetSequence: 2, forwardToRelay: nil)
+        let afterReconnectFail = await path.currentMetrics()
+        XCTAssertEqual(afterReconnectFail.consecutiveFailures, 1)
+        XCTAssertEqual(afterReconnectFail.health, .degraded)
+
+        await path.close()
+    }
+
+    func testUnmeteredPrimaryOnlyWithOnlyMeteredPathTerminatesPromptlyWithNoEligiblePaths() async throws {
+        let relay = TransportRelay(configuration: .simulatedLabDefault)
+        let config = TransportConfiguration(
+            mode: .simulatedMultipathLab,
+            schedulingMode: .unmeteredPrimaryOnly,
+            maxPayloadPerFrame: 900,
+            relayIdentityPublicKey: relay.identityPublicKeyRaw,
+            requireRelayAuthentication: true,
+            allowMeteredPaths: true
+        )
+        let client = TransportClient(configuration: config, origin: .simulated, relay: relay)
+        let meteredOnly = SimulatedTransportPath(
+            pathId: 1,
+            label: "Metered USB",
+            interfaceName: "en5",
+            isMetered: true,
+            profile: SimulatedPathProfile(baseLatencyMilliseconds: 25, throughputBytesPerSecond: 1_000_000)
+        )
+        let tempUnmetered = SimulatedTransportPath(
+            pathId: 2,
+            label: "Temp Wi-Fi",
+            interfaceName: "en0",
+            isMetered: false,
+            profile: SimulatedPathProfile(baseLatencyMilliseconds: 15, throughputBytesPerSecond: 2_000_000)
+        )
+        await client.registerPath(tempUnmetered)
+        _ = try await client.establishSession()
+        await tempUnmetered.setConnected(false)
+        await client.registerPath(meteredOnly)
+
+        do {
+            _ = try await client.sendPayload(Data("blocked-by-policy".utf8), maxRetriesPerFrame: 1)
+            XCTFail("Expected TransportClientError.noEligiblePaths without spinning")
+        } catch let err as TransportClientError {
+            XCTAssertEqual(err, .noEligiblePaths)
+        }
+        await client.closeSession()
+    }
 }

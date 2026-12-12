@@ -452,6 +452,8 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         }
 
         osBindingConfirmed = true
+        consecutiveFailures = 0
+        lastFailureWaveAt = nil
         health = .active
         startReceiveLoop(on: conn)
     }
@@ -473,6 +475,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             failAllPending(with: TransportPathError.pathDisconnected("Manually disconnected \(interfaceName)"))
         } else if connection != nil {
             consecutiveFailures = 0
+            lastFailureWaveAt = nil
             cwnd = 4
             health = .recovering
         }
@@ -487,17 +490,30 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             throw TransportPathError.pathDisconnected("UDP path \(interfaceName) not connected")
         }
 
-        try await sendDatagram(handshakeFrameWire, over: conn)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if let existing = pendingHandshakeContinuation {
+                    pendingHandshakeContinuation = nil
+                    existing.resume(throwing: TransportPathError.handshakeTimedOut)
+                }
+                pendingHandshakeContinuation = continuation
 
-        return try await withCheckedThrowingContinuation { continuation in
-            if let existing = pendingHandshakeContinuation {
-                existing.resume(throwing: TransportPathError.handshakeTimedOut)
+                conn.send(content: handshakeFrameWire, completion: .contentProcessed { [weak self] error in
+                    if let error {
+                        Task {
+                            await self?.failPendingHandshake(with: error)
+                        }
+                    }
+                })
+
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    await self?.expirePendingHandshake()
+                }
             }
-            pendingHandshakeContinuation = continuation
-
+        } onCancel: {
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.expirePendingHandshake()
+                await self?.failPendingHandshake(with: CancellationError())
             }
         }
     }
@@ -568,6 +584,9 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             return .delivered(ackWireData: ack, rttMilliseconds: rttMs)
         } catch {
             framesDropped += 1
+            guard health != .disconnected, connection != nil else {
+                return .pathDisconnected(reason: error.localizedDescription)
+            }
             let now = clock.now
             let isNewWave = lastFailureWaveAt.map { $0.duration(to: now) >= .milliseconds(100) } ?? true
             if isNewWave {
@@ -585,6 +604,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         failAllPending(with: TransportPathError.pathDisconnected("Path closed"))
         connection?.cancel()
         connection = nil
+        lastFailureWaveAt = nil
         health = .disconnected
     }
 
@@ -614,7 +634,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         }
     }
 
-    private func handleIncomingDatagram(_ data: Data) {
+    internal func handleIncomingDatagram(_ data: Data) {
         guard data.count >= FrameHeader.wireSize else { return }
         let magic = data.readBigEndianUInt16(at: 0)
         guard magic == FrameHeader.magic else { return }
@@ -651,14 +671,43 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         over conn: NWConnection,
         timeoutSeconds: TimeInterval
     ) async throws -> Data {
-        try await sendDatagram(wireFrame, over: conn)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if let existing = pendingAckContinuations.removeValue(forKey: packetSequence) {
+                    existing.resume(throwing: TransportPathError.pathDisconnected("Superseded ACK waiter for pkt \(packetSequence)"))
+                }
+                pendingAckContinuations[packetSequence] = continuation
 
-        return try await withCheckedThrowingContinuation { continuation in
-            pendingAckContinuations[packetSequence] = continuation
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.expirePendingAck(packetSequence: packetSequence)
+                conn.send(content: wireFrame, completion: .contentProcessed { [weak self] error in
+                    if let error {
+                        Task {
+                            await self?.failPendingAck(packetSequence: packetSequence, with: error)
+                        }
+                    }
+                })
+
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    await self?.expirePendingAck(packetSequence: packetSequence)
+                }
             }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.failPendingAck(packetSequence: packetSequence, with: CancellationError())
+            }
+        }
+    }
+
+    private func failPendingAck(packetSequence: UInt64, with error: Error) {
+        if let cont = pendingAckContinuations.removeValue(forKey: packetSequence) {
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func failPendingHandshake(with error: Error) {
+        if let cont = pendingHandshakeContinuation {
+            pendingHandshakeContinuation = nil
+            cont.resume(throwing: error)
         }
     }
 
