@@ -560,6 +560,79 @@ final class LocalhostRelayPacketIntegrationTests: XCTestCase {
         await adapter.close()
     }
 
+    func testDualPathWiFiAndConsentGatedUSBMultipathFailoverAndRecoveryAgainstRealRustLab() async throws {
+        let harness = try await StartedRustLab.launch(mockTunWorker: true, allowedPaths: [1, 2])
+        defer { harness.stop() }
+
+        let config = TransportConfiguration(
+            mode: .remoteRelayUDP,
+            schedulingMode: .failoverOnly,
+            maxPayloadPerFrame: 1280,
+            relayIdentityPublicKey: harness.pinnedPub,
+            requireRelayAuthentication: true,
+            preSharedKey: harness.pskData,
+            allowMeteredPaths: true
+        )
+        let client = TransportClient(configuration: config, origin: .remoteRelayInterfacePinned, relay: nil)
+
+        let wifiPath = InterfacePinnedUDPPath(
+            pathId: 1, label: "Simulated Wi-Fi", interfaceName: "lo0", isMetered: false,
+            relayHost: "127.0.0.1", relayPort: harness.port
+        )
+        let usbPath = InterfacePinnedUDPPath(
+            pathId: 2, label: "Simulated iPhone USB", interfaceName: "lo0", isMetered: true,
+            relayHost: "127.0.0.1", relayPort: harness.port
+        )
+        try await wifiPath.connect(timeoutSeconds: 3.0)
+        try await usbPath.connect(timeoutSeconds: 3.0)
+        await client.registerPath(wifiPath)
+        await client.registerPath(usbPath)
+
+        // Start with Wi-Fi consented, metered USB NOT consented.
+        let adapter = MultiflowPacketTransportAdapter(
+            transportClient: client,
+            consentPolicy: TransportPathConsentPolicy(allowWiFi: true, allowMeteredUSB: false)
+        )
+        let sessionId = try await client.establishSession()
+        await adapter.attachLiveSession()
+        try await adapter.assignInnerAddresses(try InnerAddressAssignment.localhostLab(sessionId: sessionId))
+
+        let validator = PacketValidator(maxPacketBytes: 1280)
+        let packet1 = try validator.validate(
+            Self.sampleIPv4Packet(src: [10, 77, 0, 2], dst: [198, 51, 100, 50], payload: Data("wifi-primary".utf8))
+        )
+        try await adapter.sendPacket(packet1)
+        let rx1 = try await Self.receiveWithTimeout(adapter: adapter, timeoutSeconds: 3.0)
+        XCTAssertEqual(Array(rx1[16..<20]), [10, 77, 0, 2])
+
+        // Drop Wi-Fi while metered USB consent is still disabled -> must fail closed (noConsentedPaths).
+        await wifiPath.setConnected(false)
+        do {
+            try await adapter.sendPacket(packet1)
+            XCTFail("Expected noConsentedPaths when Wi-Fi is down and allowMeteredUSB is false")
+        } catch let err as PacketTransportAdapterError {
+            XCTAssertEqual(err, .noConsentedPaths)
+        }
+
+        // Grant explicit metered USB consent -> fails over seamlessly to pathId 2 on the same session.
+        await adapter.updateConsentPolicy(TransportPathConsentPolicy(allowWiFi: true, allowMeteredUSB: true))
+        let packet2 = try validator.validate(
+            Self.sampleIPv4Packet(src: [10, 77, 0, 2], dst: [198, 51, 100, 51], payload: Data("usb-failover".utf8))
+        )
+        try await adapter.sendPacket(packet2)
+        let rx2 = try await Self.receiveWithTimeout(adapter: adapter, timeoutSeconds: 3.0)
+        XCTAssertEqual(Array(rx2[16..<20]), [10, 77, 0, 2])
+
+        // Restore Wi-Fi and verify continued round trip + clean revocation.
+        await wifiPath.setConnected(true)
+        try await adapter.sendPacket(packet1)
+        let rx3 = try await Self.receiveWithTimeout(adapter: adapter, timeoutSeconds: 3.0)
+        XCTAssertEqual(Array(rx3[16..<20]), [10, 77, 0, 2])
+
+        await adapter.revokeSession(sessionId)
+        await adapter.close()
+    }
+
     // MARK: - Helpers
 
     private struct StartedRustLab {
@@ -570,7 +643,7 @@ final class LocalhostRelayPacketIntegrationTests: XCTestCase {
         let pinnedPub: Data
         let pskData: Data
 
-        static func launch(mockTunWorker: Bool = false) async throws -> StartedRustLab {
+        static func launch(mockTunWorker: Bool = false, allowedPaths: [Int] = [1]) async throws -> StartedRustLab {
             guard let relayBinaryURL = locateRelayBinary() else {
                 throw XCTSkip("multiflow-relay binary not found; build Relay/multiflow-relay first")
             }
@@ -609,7 +682,7 @@ final class LocalhostRelayPacketIntegrationTests: XCTestCase {
                     [
                         "ipv4": "10.77.0.2",
                         "ipv6": "fd77::2",
-                        "allowed_paths": [1]
+                        "allowed_paths": allowedPaths
                     ]
                 ]
             ]

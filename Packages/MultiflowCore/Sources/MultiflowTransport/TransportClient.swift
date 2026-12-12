@@ -89,10 +89,16 @@ public actor TransportClient {
         return (session.sessionId, session.clientToRelayCipher, session.relayToClientCipher)
     }
 
-    public func hasEligiblePath(allowWiFi: Bool, allowMeteredUSB: Bool) -> Bool {
-        paths.values.contains { link in
-            link.isMetered ? allowMeteredUSB : allowWiFi
+    public func hasEligiblePath(allowWiFi: Bool, allowMeteredUSB: Bool) async -> Bool {
+        for link in paths.values {
+            let permitted = link.isMetered ? allowMeteredUSB : allowWiFi
+            guard permitted else { continue }
+            let health = await link.currentMetrics().health
+            if health == .active || health == .degraded || health == .recovering || health == .congested {
+                return true
+            }
         }
+        return false
     }
 
     /// Sends an authenticated 36-byte ACK for a received R2C DATA frame without awaiting an ACK back
