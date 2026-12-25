@@ -44,7 +44,7 @@ public enum PhysicalBenchmark {
     public typealias Update = @Sendable (RelayMeasurement) async -> Void
 
     public static func run(profile: BallisticProfile, mode: PhysicalMode, consent: Bool,
-                           seconds: Int, mebibytes: Int, update: Update) async {
+                           seconds: Int, mebibytes: Int, direction: BenchmarkDirection = .upload, update: Update) async {
         var initial = RelayMeasurement()
         do {
             guard profile.validEndpoint, (5...300).contains(seconds), (1...512).contains(mebibytes)
@@ -66,13 +66,17 @@ public enum PhysicalBenchmark {
                 let client = TransportClient(configuration: config, origin: .remoteRelayInterfacePinned, relay: nil)
                 await client.measure(with: meter)
                 do {
-                    try await transfer(profile, mode, consent, seconds, discovery, client, meter, attempt, update)
+                    try await transfer(profile, mode, consent, seconds, direction, mebibytes * 1_048_576, discovery, client, meter, attempt, update)
                     await client.closeSession()
                     break
                 } catch {
                     await client.closeSession()
                     await meter.live([])
                     if Task.isCancelled { status = "Cancelled"; break }
+                    if case DownloadError.unsupported = error {
+                        status = error.localizedDescription
+                        break
+                    }
                     if error is RunLimit { break }
                     if await meter.finished { break }
                     if error is HandshakeAuthenticationError || attempt == 3 {
@@ -86,8 +90,8 @@ public enum PhysicalBenchmark {
             }
             await meter.live([])
             let final = await meter.snapshot(status)
-            if status == "Limit reached" && final.useful == 0 {
-                status = "Limit reached before any confirmed upload"
+            if status == "Limit reached" && final.combined == 0 {
+                status = "Limit reached before any confirmed data"
             }
             await update(meter.snapshot(Task.isCancelled ? "Cancelled" : status))
         } catch {
@@ -102,8 +106,10 @@ public enum PhysicalBenchmark {
     }
 
     private static func transfer(_ profile: BallisticProfile, _ mode: PhysicalMode, _ consent: Bool,
-                                 _ seconds: Int, _ service: InterfaceDiscoveryService, _ client: TransportClient,
+                                 _ seconds: Int, _ direction: BenchmarkDirection, _ bytes: Int,
+                                 _ service: InterfaceDiscoveryService, _ client: TransportClient,
                                  _ meter: BenchmarkMeter, _ attempt: Int, _ update: Update) async throws {
+        var channels = [DownloadChannel]()
         var bound = [UInt8: PathReadiness]()
         var established = false
         var nextCheck = ContinuousClock.now
@@ -160,6 +166,11 @@ public enum PhysicalBenchmark {
                     bound[id] = nil
                 }
                 guard !bound.isEmpty else { throw BenchmarkIssue.noAck }
+                if direction != .upload {
+                    channels = try await client.downloadChannels(bytes: bytes, seconds: seconds)
+                    let granted = Set(channels.map { $0.link.pathId })
+                    bound = bound.filter { granted.contains($0.key) }
+                }
                 await meter.live(bound.values.map(\.id))
                 nextCheck = ContinuousClock.now.advanced(by: .seconds(1))
             }
@@ -174,7 +185,7 @@ public enum PhysicalBenchmark {
                     continue
                 }
             }
-            _ = try await client.sendPayload(payload, maxRetriesPerFrame: 2)
+            try await client.benchmarkBatch(payload, direction: direction, channels: channels)
         }
     }
 }

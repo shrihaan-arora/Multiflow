@@ -33,6 +33,48 @@ public actor TransportClient {
     private var meter: BenchmarkMeter?
     func measure(with meter: BenchmarkMeter) { self.meter = meter }
 
+    func downloadChannels(bytes: Int, seconds: Int) async throws -> [DownloadChannel] {
+        guard let session, let meter, authStatus == .mutualAuthenticated,
+              configuration.preSharedKey != nil, configuration.requireRelayAuthentication,
+              configuration.relayIdentityPublicKey != nil else { throw DownloadError.invalid }
+        var channels = [DownloadChannel]()
+        for id in paths.keys.sorted() {
+            guard let link = paths[id], !link.isMetered || configuration.allowMeteredPaths else { continue }
+            do {
+                let channel = try await DownloadChannel.negotiate(link, session: session, meter: meter,
+                                                                  bytes: bytes, seconds: seconds)
+                channels.append(channel)
+            } catch DownloadError.noResponse {
+                // A failed return-route check takes only this socket out of service.
+                await removePath(pathId: id)
+            }
+        }
+        guard !channels.isEmpty else { throw DownloadError.noResponse }
+        await meter.confirmDownload()
+        return channels
+    }
+
+    func benchmarkBatch(_ payload: Data, direction: BenchmarkDirection, channels: [DownloadChannel]) async throws {
+        switch direction {
+        case .upload: _ = try await sendPayload(payload, maxRetriesPerFrame: 2)
+        case .download: try await DownloadChannel.receive(channels)
+        case .both:
+            // A budget stop must drain already admitted packets in both directions.
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    do { try await DownloadChannel.receive(channels, maxFrames: 12) }
+                    catch RunLimit.reached {}
+                }
+                group.addTask {
+                    do { _ = try await self.sendPayload(payload, maxRetriesPerFrame: 2) }
+                    catch RunLimit.reached {}
+                }
+                try await group.waitForAll()
+            }
+            if await meter?.finished == true { throw RunLimit.reached }
+        }
+    }
+
     private var configuration: TransportConfiguration
     private let origin: TransportEnvironmentOrigin
     private let relay: TransportRelay?

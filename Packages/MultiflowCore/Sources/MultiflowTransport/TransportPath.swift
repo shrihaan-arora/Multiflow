@@ -365,6 +365,8 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
     private var observedThroughputBps: Double = 1_500_000
     private var lastActivityAt: Date?
 
+    private var ackTimeouts: [UInt64: Task<Void, Never>] = [:]
+    var pendingTimeoutCount: Int { ackTimeouts.count }
     private var pendingAckContinuations: [UInt64: CheckedContinuation<Data, Error>] = [:]
     private var pendingHandshakeContinuation: CheckedContinuation<Data, Error>?
     private var inboundDatagramHandler: (@Sendable (Data, UInt8) async -> Void)?
@@ -600,7 +602,13 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
                 jitterMs = jitterMs + (abs(rttMs - prev) - jitterMs) / 16.0
             }
             lastRTTMs = rttMs
-            observedThroughputBps = Double(wireFrame.count) / max(0.0005, rttMs / 1000.0)
+            // A download control is small, but its encrypted response carries the actual chunk.
+            // Avoid replacing a data sample with a heartbeat or overreacting to a single RTT.
+            let exchanged = max(wireFrame.count, ack.count)
+            if exchanged >= 256 {
+                let sample = Double(exchanged) / max(0.0005, rttMs / 1000.0)
+                observedThroughputBps = observedThroughputBps * 0.8 + sample * 0.2
+            }
 
             return .delivered(ackWireData: ack, rttMilliseconds: rttMs)
         } catch {
@@ -672,6 +680,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         if frameTypeByte == FrameType.ack.rawValue {
             // Relay places the client's acknowledgedPacketSequence in ACK.header.streamSequence [24..31]
             let ackedPktSeq = data.readBigEndianUInt64(at: 24)
+            ackTimeouts.removeValue(forKey: ackedPktSeq)?.cancel()
             if let cont = pendingAckContinuations.removeValue(forKey: ackedPktSeq) {
                 cont.resume(returning: data)
             }
@@ -707,8 +716,9 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
                     }
                 })
 
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                ackTimeouts.removeValue(forKey: packetSequence)?.cancel()
+                ackTimeouts[packetSequence] = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(timeoutSeconds)) } catch { return }
                     await self?.expirePendingAck(packetSequence: packetSequence)
                 }
             }
@@ -720,6 +730,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
     }
 
     private func failPendingAck(packetSequence: UInt64, with error: Error) {
+        ackTimeouts.removeValue(forKey: packetSequence)?.cancel()
         if let cont = pendingAckContinuations.removeValue(forKey: packetSequence) {
             cont.resume(throwing: error)
         }
@@ -733,6 +744,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
     }
 
     private func expirePendingAck(packetSequence: UInt64) {
+        ackTimeouts.removeValue(forKey: packetSequence)
         if let cont = pendingAckContinuations.removeValue(forKey: packetSequence) {
             cont.resume(throwing: TransportPathError.pathDisconnected("ACK timeout for pkt \(packetSequence)"))
         }
@@ -750,6 +762,8 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             pendingHandshakeContinuation = nil
             hCont.resume(throwing: error)
         }
+        for timer in ackTimeouts.values { timer.cancel() }
+        ackTimeouts.removeAll()
         let all = pendingAckContinuations
         pendingAckContinuations.removeAll()
         for (_, cont) in all {

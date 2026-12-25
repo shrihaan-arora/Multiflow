@@ -9,6 +9,14 @@ import CryptoKit
 /// and verifying structured JSON logs confirm exact reconstruction and forged-credential rejection.
 final class LinuxRelayInteropTests: XCTestCase {
     func testSwiftClientInteroperatesWithRealRustRelayProcessOverUDP() async throws {
+        try await exerciseRelay(benchmark: false)
+    }
+
+    func testRustBidirectionalTrials() async throws {
+        try await exerciseRelay(benchmark: true)
+    }
+
+    private func exerciseRelay(benchmark: Bool) async throws {
         guard let relayBinaryURL = Self.locateRelayBinary() else {
             throw XCTSkip("multiflow-relay binary not built yet; run cargo build --release inside Relay/multiflow-relay")
         }
@@ -87,6 +95,18 @@ final class LinuxRelayInteropTests: XCTestCase {
             preSharedKey: loadedFromKeychain,
             allowMeteredPaths: true
         )
+        if benchmark {
+            let start = ContinuousClock.now
+            try await runTrials(port: port, configuration: config)
+            serverProc.terminate()
+            let event = try await logCollector.waitForEvent("relay_shutting_down", timeoutSeconds: 5)
+            let resources = try XCTUnwrap(event["details"] as? [String: Any])
+            let peak = try XCTUnwrap(resources["max_rss_kb"] as? Int)
+            let cpu = try XCTUnwrap(resources["cpu_time_ms"] as? Int)
+            XCTAssertEqual(resources["cleared_sessions"] as? Int, 0)
+            print("MF17 Rust peak KiB \(peak), CPU ms \(cpu), elapsed \(start.duration(to: .now))")
+            return
+        }
         let path1 = InterfacePinnedUDPPath(pathId: 1, label: "Interop Path 1", interfaceName: "lo0", isMetered: false, relayHost: "127.0.0.1", relayPort: port)
         let path2 = InterfacePinnedUDPPath(pathId: 2, label: "Interop Path 2", interfaceName: "lo0", isMetered: false, relayHost: "127.0.0.1", relayPort: port)
         try await path1.connect(timeoutSeconds: 3.0)
@@ -218,5 +238,88 @@ private final class LineLogCollector: @unchecked Sendable {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
         throw NSError(domain: "LinuxRelayInteropTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for relay event \(eventName)"])
+    }
+}
+
+extension LinuxRelayInteropTests {
+    private func runTrials(port: UInt16, configuration: TransportConfiguration) async throws {
+        let extended = ProcessInfo.processInfo.environment["MULTIFLOW_EXTENDED_LOOPBACK"] == "1"
+        let budget = (extended ? 16 : 2) * 1_048_576
+        let payload = Data(repeating: 0x51, count: 24_000)
+        func connect(_ id: UInt8, to client: TransportClient) async throws {
+            let path = InterfacePinnedUDPPath(pathId: id, label: "Loopback \(id)", interfaceName: "lo0",
+                                             isMetered: false, relayHost: "127.0.0.1", relayPort: port)
+            try await path.connect()
+            await client.registerPath(path)
+        }
+        for trial in 1...3 {
+            for direction in BenchmarkDirection.allCases {
+                for ids: [UInt8] in [[1], [2], [1, 2]] {
+                    let meter = BenchmarkMeter(seconds: 5, bytes: budget)
+                    let client = TransportClient(configuration: configuration, origin: .localLoopbackRelay, relay: nil)
+                    await client.measure(with: meter)
+                    for id in ids { try await connect(id, to: client) }
+                    _ = try await client.establishSession()
+                    let heartbeats = await client.sendHeartbeats()
+                    XCTAssertEqual(heartbeats.count, ids.count)
+                    let channels = direction == .upload ? [] : try await client.downloadChannels(bytes: budget, seconds: 5)
+                    do {
+                        while !(await meter.finished) {
+                            try await client.benchmarkBatch(payload, direction: direction, channels: channels)
+                        }
+                    } catch RunLimit.reached {}
+                    await client.closeSession()
+                    let result = await meter.snapshot("done")
+                    XCTAssertLessThanOrEqual(result.bytes, budget)
+                    XCTAssertEqual(result.useful > 0, direction != .download)
+                    XCTAssertEqual(result.downloaded > 0, direction != .upload)
+                    XCTAssertEqual(result.downloaded % 1200, 0)
+                    XCTAssertEqual(result.downloadByID.count, direction == .upload ? 0 : ids.count)
+                    XCTAssertEqual(result.paths.count, 1, "Both sockets use the same physical interface")
+                    let row = try XCTUnwrap(result.paths["lo0"])
+                    print("MF17,\(trial),\(direction.rawValue),\(ids.map(String.init).joined()),\(result.seconds),\(result.useful),\(result.downloaded),\(result.bytes),\(row.rtt ?? -1),\(row.jitter ?? -1),\(row.loss ?? -1),\(row.retries),\(result.cpuPercent ?? -1),\(result.peakRSS ?? -1)")
+                }
+            }
+        }
+
+        let client = TransportClient(configuration: configuration, origin: .localLoopbackRelay, relay: nil)
+        let meter = BenchmarkMeter(seconds: 10, bytes: budget)
+        await client.measure(with: meter)
+        try await connect(1, to: client)
+        try await connect(2, to: client)
+        _ = try await client.establishSession()
+        var channels = try await client.downloadChannels(bytes: budget, seconds: 10)
+        try await DownloadChannel.receive(channels)
+        await client.removePath(pathId: 1)
+        channels = try await client.downloadChannels(bytes: budget, seconds: 10)
+        XCTAssertEqual(channels.count, 1)
+        try await DownloadChannel.receive(channels)
+        let start = ContinuousClock.now
+        try await connect(1, to: client)
+        channels = try await client.downloadChannels(bytes: budget, seconds: 10)
+        let before = await meter.snapshot("before")
+        try await DownloadChannel.receive(channels)
+        let after = await meter.snapshot("after")
+        XCTAssertGreaterThan(after.downloadByID[1] ?? 0, before.downloadByID[1] ?? 0)
+        print("MF17 recovery \(start.duration(to: .now))")
+        let active = channels
+        let task = Task {
+            while true {
+                try Task.checkCancellation()
+                try await DownloadChannel.receive(active)
+            }
+        }
+        // Verify cancellation after the transfer has made progress.
+        for _ in 0..<100 {
+            if await meter.snapshot("running").downloaded > after.downloaded { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        task.cancel()
+        do { try await task.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        let cancelled = await meter.snapshot("cancelled")
+        XCTAssertGreaterThan(cancelled.downloaded, after.downloaded)
+        await client.closeSession()
+        let context = await client.activeSessionSecurityContext()
+        XCTAssertNil(context)
     }
 }

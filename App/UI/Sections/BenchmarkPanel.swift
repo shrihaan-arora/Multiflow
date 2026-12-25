@@ -1,4 +1,5 @@
 import SwiftUI
+import Charts
 import MultiflowCore
 import MultiflowTransport
 
@@ -8,12 +9,12 @@ final class BenchmarkController {
     var result: RelayMeasurement?
     var running: Bool { task != nil }
 
-    func start(_ profile: BallisticProfile, mode: PhysicalMode, consent: Bool, seconds: Int, limit: Int) {
+    func start(_ profile: BallisticProfile, mode: PhysicalMode, direction: BenchmarkDirection, consent: Bool, seconds: Int, limit: Int) {
         guard !running else { return }
         result = RelayMeasurement()
         task = Task { [weak self] in
             await PhysicalBenchmark.run(profile: profile, mode: mode, consent: consent,
-                                        seconds: seconds, mebibytes: limit) { [weak self] sample in
+                                        seconds: seconds, mebibytes: limit, direction: direction) { [weak self] sample in
                 await self?.publish(sample)
             }
             self?.task = nil
@@ -28,6 +29,7 @@ struct BenchmarkPanel: View {
     let controller: BenchmarkController
     let profile: BallisticProfile
     let candidates: [PathReadiness]
+    @State private var direction = BenchmarkDirection.upload
     @State private var mode = PhysicalMode.wifi
     @State private var seconds = 15
     @State private var limit = 8
@@ -37,9 +39,13 @@ struct BenchmarkPanel: View {
         MultiflowCard(padding: 12) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack {
-                    Label("Relay upload", systemImage: "speedometer").font(.headline)
+                    Label("UDP relay benchmark", systemImage: "speedometer").font(.headline)
                     Spacer()
-                    Text("UDP · Download unsupported · No Internet speed test").font(.caption).foregroundStyle(.secondary)
+                    Picker("Direction", selection: $direction) {
+                        ForEach(BenchmarkDirection.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 340)
+                    .disabled(controller.running)
                 }
                 HStack {
                     Group {
@@ -61,16 +67,18 @@ struct BenchmarkPanel: View {
                         }.disabled(!mode.ready(candidates) || !profile.validEndpoint)
                     }
                 }
+                Text(capability).font(.caption).foregroundStyle(.secondary)
                 if !mode.ready(candidates) {
                     Text("Required paths unavailable. Check the addresses and routes below.").foregroundStyle(.orange)
                 } else if mode == .failover {
                     Text("Withdraws the Wi-Fi socket for the middle third of the run, then restores it. Traffic is paced to the limit.")
                 } else if mode == .sustained {
-                    Text("Paced to the data limit. Use Wi-Fi mode to measure unpaced upload speed.")
+                    Text("Paced to the data limit. Use Wi-Fi mode for an unpaced run.")
                 }
                 if let result = controller.result { results(result) }
             }.font(.callout)
         }
+        .onChange(of: direction) { controller.result = nil }
         .onChange(of: mode) {
             controller.result = nil
             if mode == .sustained { seconds = 120 }
@@ -83,8 +91,14 @@ struct BenchmarkPanel: View {
         }
     }
 
+    private var capability: String {
+        if direction == .upload { return "Upload uses v2 ACKs · Measures the relay link only" }
+        if controller.result?.downloadConfirmed == true { return "Authenticated MFD1 download grant verified" }
+        return "Requires an MFD1 relay · Capability checked before payload transfer"
+    }
+
     private func start(consent: Bool) {
-        controller.start(profile, mode: mode, consent: consent, seconds: seconds, limit: limit)
+        controller.start(profile, mode: mode, direction: direction, consent: consent, seconds: seconds, limit: limit)
     }
 
     private func results(_ result: RelayMeasurement) -> some View {
@@ -93,10 +107,36 @@ struct BenchmarkPanel: View {
                 Text("Authenticated paths · " + result.active.joined(separator: " + "))
             }
             Text("\(result.status) · \(number(result.seconds)) s · \(result.bytes) protocol bytes").bold()
-            Text("Useful upload · \(rate(result.useful, result.seconds)) · \(result.useful) unique bytes")
+            ProgressView(value: result.progress).tint(MultiflowTheme.Colors.violetAccent)
+            if result.combined > 0 {
+                HStack(spacing: 16) {
+                    if direction != .download { Label(rate(result.useful, result.seconds), systemImage: "arrow.up") }
+                    if direction != .upload { Label(rate(result.downloaded, result.seconds), systemImage: "arrow.down") }
+                    Spacer()
+                    Text("Combined · \(rate(result.combined, result.seconds))").bold()
+                }
+                .font(.callout)
+                Text("\(result.combined) useful bytes · \(result.bytes - result.combined) protocol and retry bytes")
+                if let cpu = result.cpuPercent, let peak = result.peakRSS {
+                    Text("App CPU \(number(cpu))% · Process peak RSS \(number(Double(peak) / 1_048_576)) MiB")
+                }
+            }
             ForEach(result.paths.values.sorted { $0.id < $1.id }) { path in
-                let share = result.useful > 0 ? number(100 * Double(path.useful) / Double(result.useful)) + "%" : "—"
-                Text("\(path.id) · \(rate(path.useful, result.seconds)) · \(share) · \(path.sent + path.received) B · \(path.retries) retries")
+                let total = Double(max(1, result.combined))
+                let share = 100 * Double(path.useful + path.downloaded) / total
+                HStack {
+                    Text("\(path.id) · \(number(share))%").bold()
+                    Text("↑ \(rate(path.useful, result.seconds))   ↓ \(rate(path.downloaded, result.seconds))")
+                    Spacer()
+                    Text("\(path.sent + path.received) B · \(path.retries) retries")
+                }
+                Chart {
+                    BarMark(x: .value("Upload", Double(path.useful) / total), y: .value("Path", path.id))
+                        .foregroundStyle(MultiflowTheme.Colors.cyanAccent)
+                    BarMark(x: .value("Download", Double(path.downloaded) / total), y: .value("Path", path.id))
+                        .foregroundStyle(MultiflowTheme.Colors.violetAccent)
+                }
+                .chartXScale(domain: 0...1).chartXAxis(.hidden).chartYAxis(.hidden).frame(height: 8)
                 Text("RTT \(number(path.rtt)) ms · Jitter \(number(path.jitter)) ms · ACK loss \(number(path.loss))%")
                     .foregroundStyle(.secondary)
             }
@@ -106,7 +146,7 @@ struct BenchmarkPanel: View {
 
     private func rate(_ bytes: Int, _ seconds: Double) -> String {
         guard seconds > 0 else { return "—" }
-        return MultiflowFormatter.formatBitsRate(bytesPerSecond: Double(bytes) / seconds)
+        return number(Double(bytes) * 8 / seconds / 1_000_000) + " Mbps"
     }
 
     private func number(_ value: Double?) -> String {

@@ -1,8 +1,10 @@
 import Foundation
+import Darwin
 
 public struct BenchmarkPath: Sendable, Identifiable {
     public let id: String
     public internal(set) var useful = 0
+    public internal(set) var downloaded = 0
     public internal(set) var sent = 0
     public internal(set) var received = 0
     public internal(set) var attempts = 0
@@ -23,6 +25,13 @@ public struct RelayMeasurement: Sendable {
     public internal(set) var sawMultipath = false
     public internal(set) var recovered = false
     public internal(set) var status = "Preparing"
+    public internal(set) var downloadConfirmed = false
+    public internal(set) var downloadByID: [UInt8: Int] = [:]
+    public internal(set) var cpuPercent: Double?
+    public internal(set) var peakRSS: Int?
+    public internal(set) var progress = 0.0
+    public var downloaded: Int { paths.values.reduce(0) { $0 + $1.downloaded } }
+    public var combined: Int { useful + downloaded }
     public var useful: Int { paths.values.reduce(0) { $0 + $1.useful } }
     public var bytes: Int { paths.values.reduce(0) { $0 + $1.sent + $1.received } }
     public var established: Bool { Set(active).count >= 2 }
@@ -34,6 +43,7 @@ enum RunLimit: Error { case reached }
 /// Reserve a full protocol reply before dispatch, including during concurrent waves.
 /// Missing replies retain their reservation to cover late packets.
 actor BenchmarkMeter {
+    private let cpuStart = clock()
     private let start = ContinuousClock.now
     private let deadline: ContinuousClock.Instant
     private let maximum: Int
@@ -83,7 +93,9 @@ actor BenchmarkMeter {
         result.paths[name]?.received += bytes
     }
 
-    func credit(_ name: String, sequence: UInt64, bytes: Int, rtt: Double) {
+    func confirmDownload() { result.downloadConfirmed = true }
+
+    func credit(_ name: String, sequence: UInt64, bytes: Int, rtt: Double, download: Bool = false, pathID: UInt8 = 0) {
         guard var row = result.paths[name] else { return }
         row.acknowledgments += 1
         if let last = row.rtt {
@@ -91,7 +103,11 @@ actor BenchmarkMeter {
             row.jitter = row.jitter.map { $0 * 0.875 + delta * 0.125 } ?? delta
         }
         row.rtt = rtt
-        if credited.insert(sequence).inserted { row.useful += bytes }
+        // Downloads already passed the session replay window and a single-use packet waiter.
+        if download {
+            row.downloaded += bytes
+            result.downloadByID[pathID, default: 0] += bytes
+        } else if credited.insert(sequence).inserted { row.useful += bytes }
         result.paths[name] = row
         if let outage, previous.count == 1 && previous.contains(name) {
             result.failoverMS = outage.duration(to: .now).millisecondsValue
@@ -120,6 +136,14 @@ actor BenchmarkMeter {
     func snapshot(_ status: String) -> RelayMeasurement {
         result.status = status
         result.seconds = start.duration(to: .now).millisecondsValue / 1000
+        result.progress = min(1, max(Double(maximum - remaining) / Double(maximum),
+                                     result.seconds * 1000 / start.duration(to: deadline).millisecondsValue))
+        let ticks = clock()
+        if ticks >= cpuStart, cpuStart >= 0, result.seconds > 0 {
+            result.cpuPercent = 100 * Double(ticks - cpuStart) / Double(CLOCKS_PER_SEC) / result.seconds
+        }
+        var usage = rusage()
+        if getrusage(RUSAGE_SELF, &usage) == 0 { result.peakRSS = usage.ru_maxrss }
         return result
     }
 }
