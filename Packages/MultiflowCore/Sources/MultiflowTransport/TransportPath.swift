@@ -344,6 +344,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
     private let host: String
     private let port: UInt16
     private let allowLoopbackWithoutNWInterface: Bool
+    private let requireUnmeteredWiFi: Bool
     private var connection: NWConnection?
     private var health: TransportPathHealth = .initializing
     private var minRTTMs: Double = 1000.0
@@ -375,7 +376,8 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         isMetered: Bool,
         relayHost: String,
         relayPort: UInt16,
-        allowLoopbackWithoutNWInterface: Bool = true
+        allowLoopbackWithoutNWInterface: Bool = true,
+        requireUnmeteredWiFi: Bool = false
     ) {
         self.pathId = pathId
         self.label = label
@@ -384,6 +386,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         self.host = relayHost
         self.port = relayPort
         self.allowLoopbackWithoutNWInterface = allowLoopbackWithoutNWInterface
+        self.requireUnmeteredWiFi = requireUnmeteredWiFi
     }
 
     public func connect(timeoutSeconds: TimeInterval = 3.0) async throws {
@@ -394,13 +397,21 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
 
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
+        if requireUnmeteredWiFi {
+            params.prohibitExpensivePaths = true
+            params.prohibitConstrainedPaths = true
+            params.prohibitedInterfaceTypes = [.cellular]
+        }
 
-        if interfaceName == "lo0" && allowLoopbackWithoutNWInterface {
+        if interfaceName == "lo0" && allowLoopbackWithoutNWInterface && !requireUnmeteredWiFi {
             osBindingConfirmed = true
         } else {
             guard let nwInterface = await Self.discoverNWInterface(named: interfaceName, timeoutSeconds: 1.5) else {
                 osBindingConfirmed = false
                 health = .failed
+                throw TransportPathError.interfaceBindingUnavailable(interfaceName)
+            }
+            if requireUnmeteredWiFi && nwInterface.type != .wifi {
                 throw TransportPathError.interfaceBindingUnavailable(interfaceName)
             }
             params.requiredInterface = nwInterface
@@ -421,7 +432,8 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
                 }
             }
 
-            conn.stateUpdateHandler = { state in
+            conn.stateUpdateHandler = { [weak conn] state in
+                guard let conn else { return }
                 switch state {
                 case .ready:
                     let actualBSD = conn.currentPath?.availableInterfaces.first?.name
@@ -766,7 +778,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         }
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
+        while Date() < deadline && !Task.isCancelled {
             for m in monitors {
                 if let match = m.currentPath.availableInterfaces.first(where: { $0.name == bsdName }) {
                     return match

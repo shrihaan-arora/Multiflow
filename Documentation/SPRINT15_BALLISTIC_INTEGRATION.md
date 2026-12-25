@@ -1,0 +1,18 @@
+# Sprint 15 · Ballistic integration
+
+Checkpoint on sprint15/ballistic-integration, starting at 0a0df98. Implementation and local verification complete. Owner verified live dashboard and authenticated production LAN XCTest. GUI authentication and exact disk capacity remain outstanding. See [test results](SPRINT15_TEST_RESULTS.md) and [owner actions](SPRINT15_OWNER_ACTIONS.md).
+
+## Changed files and behavior
+
+- App/State/MultiflowAppState.swift, App/UI/Dashboard/DashboardView.swift and Multiflow.xcodeproj/project.pbxproj register the new sidebar destination. App/MultiflowApp.swift adds a Debug snapshot option that skips the usual probe run.
+- App/UI/Sections/BallisticView.swift owns presentation, manual refresh and the cancellable 15-second polling task. Leaving the section or entering background stops polling. The app state retains the last sample and the explicitly started relay connection across navigation. Use Disconnect to end it. Saved endpoints and the selected address and port live in app preferences.
+- Packages/MultiflowCore/Sources/MultiflowTransport/BallisticDashboard.swift reads only the SSH-forwarded loopback root. The live page supplies HTML scalar article cards and SVG charts. The parser allowlists labels and values, ignores graphics, rejects unrelated pages, limits responses to 256 KiB and refuses redirects. A dash means unavailable. The dashboard's metric age plus elapsed time reaches stale at 60 seconds. Unknown age is treated as stale. Failed refreshes mark retained values as cached. The service state and session count describe the server as a whole.
+- BallisticRelay.swift in the same directory restricts profiles to private IPv4 and nonzero UDP ports. All share the supplied Ed25519 pin (fingerprint fa82d728ccf48434) and ballistic-lan Keychain account. No credentials enter preferences. Editing the UDP destination leaves the SSH monitor unchanged.
+- TransportPath.swift adds an opt-in Network.framework Wi-Fi requirement with expensive, constrained and cellular routes prohibited. Existing callers keep their defaults. Ballistic also filters discovery before reading Keychain and disables metered scheduling. The client authenticates with the existing pinned protocol and requires an encrypted heartbeat response. Test closes after one check. Connect repeats heartbeats every 10 seconds. Transient failures allow three retries per Connect after 2, 4 and 8 seconds. Credential, explicit authentication and validation errors stop immediately. Cancellation closes the client. A pending macOS credential dialog may require dismissal first.
+- Packages/MultiflowCore/Tests/MultiflowTransportTests/BallisticTests.swift covers fixtures, real loopback and opt-in LAN validation. The three SPRINT15 documents record implementation, evidence and handoff.
+
+## Interpretation and next work
+
+Detected interfaces may lack addresses or Internet reachability. Path health, last probe RTT and loss come from existing monitoring. A successful probe only establishes reachability to its configured target at that time. OS counter rates and the chart include other applications. A UDP reply can fail authentication. A verified Wi-Fi session carries control traffic only. No USB fallback, multipath session, routing or Internet acceleration is enabled by this section.
+
+Sprint 16 should verify owner-approved live reconnect after a Wi-Fi interruption, agree a versioned structured monitor contract including filesystem capacity, and address the existing duplicate Core linkage warnings. Plan distinct-path benchmarks only with explicit cellular consent and a relay independently reachable from both uplinks. Keep VPN entitlement and forwarding work separate.

@@ -155,6 +155,8 @@ public struct DashboardView: View {
     @ViewBuilder
     private var detailView: some View {
         switch appState.selectedSection {
+        case .ballistic:
+            BallisticView(appState: appState)
         case .overview:
             OverviewView(appState: appState)
         case .connections:

@@ -11,6 +11,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case traffic = "Traffic"
     case topology = "Topology"
     case scheduling = "Scheduling"
+    case ballistic = "Ballistic"
     case logs = "Logs"
     case settings = "Settings"
 
@@ -23,6 +24,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
         case .traffic: return "chart.xyaxis.line"
         case .topology: return "point.3.connected.trianglepath.dotted"
         case .scheduling: return "slider.horizontal.3"
+        case .ballistic: return "server.rack"
         case .logs: return "list.bullet.rectangle"
         case .settings: return "gearshape"
         }
@@ -72,6 +74,7 @@ public struct TrafficHistoryPoint: Identifiable, Sendable, Equatable {
 @MainActor
 @Observable
 public final class MultiflowAppState {
+    let ballistic = BallisticConnection()
     public private(set) var state: MultiflowState = MultiflowState()
     public var selectedSection: SidebarSection = .overview
     public private(set) var aggregateTrafficHistory: [TrafficHistoryPoint] = []
@@ -135,6 +138,7 @@ public final class MultiflowAppState {
 
     /// Cancels UI stream subscription and stops `ConnectionManager` background loops cleanly.
     public func stop() async {
+        ballistic.stop()
         subscriptionTask?.cancel()
         subscriptionTask = nil
         await connectionManager.stopMonitoring()
