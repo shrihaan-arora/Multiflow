@@ -40,6 +40,16 @@ public struct BallisticMetrics: Sendable {
         guard !values.isEmpty || service != nil else { throw URLError(.cannotParseResponse) }
     }
 
+    public func display(_ field: Field) -> String {
+        guard let number = values[field] else { return "—" }
+        if field == .relayMinutes || field == .hostMinutes {
+            guard number < 1e12 else { return "—" }
+            let minutes = Int(number)
+            return "\(minutes / 1440)d \((minutes / 60) % 24)h \(minutes % 60)m"
+        }
+        return number.formatted(.number.precision(.fractionLength(0...2)))
+    }
+
     public func stale(at now: Date) -> Bool {
         guard let age = values[.age] else { return true }
         return age + now.timeIntervalSince(received) >= 60
@@ -72,6 +82,7 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 }
 
 public struct DashboardReading: Sendable {
+    public private(set) var history: [BallisticMetrics] = []
     public private(set) var last: BallisticMetrics?
     public private(set) var failure: String?
     public init() {}
@@ -79,6 +90,10 @@ public struct DashboardReading: Sendable {
     public mutating func record(_ result: Result<BallisticMetrics, Error>) {
         switch result {
         case .success(let sample):
+            if !sample.stale(at: sample.received) {
+                history.append(sample)
+                if history.count > 120 { history.removeFirst() }
+            }
             last = sample
             failure = nil
         case .failure(let error):

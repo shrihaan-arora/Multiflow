@@ -187,8 +187,7 @@ public struct NetworkDiscoverySnapshot: Sendable, Equatable {
     public var activeExternalUplinks: [NetworkInterfaceInfo] {
         interfaces.filter {
             $0.kind.isExternalUplinkCandidate &&
-            $0.status == .up &&
-            ($0.primaryIPv4Address != nil || $0.primaryIPv6Address != nil)
+            $0.linkReady
         }
     }
 }

@@ -50,7 +50,7 @@ public struct ProbePolicy: Codable, Sendable, Equatable {
 
         let isMetered = interface.isExpensive || interface.isConstrained || interface.kind == .iPhoneUSB || interface.kind == .cellular
         if isMetered {
-            return explicitOptIn || allowMeteredProbing
+            return explicitOptIn
         }
         return explicitOptIn || activeProbingEnabled
     }
@@ -70,7 +70,6 @@ public protocol PathProber: Sendable {
 public final class InterfacePinnedPathProber: PathProber, @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.multiflow.pathprober", qos: .utility)
-    private var interfacesByBSD: [String: NWInterface] = [:]
     private var monitors: [NWPathMonitor] = []
 
     public init() {
@@ -96,34 +95,15 @@ public final class InterfacePinnedPathProber: PathProber, @unchecked Sendable {
 
         let created = [generalMonitor, wifiMonitor, wiredMonitor, cellularMonitor]
         for monitor in created {
-            monitor.pathUpdateHandler = { [weak self] path in
-                self?.recordInterfaces(from: path)
-            }
             monitor.start(queue: queue)
-            recordInterfaces(from: monitor.currentPath)
         }
-
-        lock.withLock {
-            self.monitors = created
-        }
-    }
-
-    private func recordInterfaces(from path: NWPath) {
-        lock.withLock {
-            for iface in path.availableInterfaces {
-                interfacesByBSD[iface.name] = iface
-            }
-        }
+        lock.withLock { monitors = created }
     }
 
     private func resolveNWInterface(named bsdName: String) -> NWInterface? {
         lock.withLock {
-            if let existing = interfacesByBSD[bsdName] {
-                return existing
-            }
             for monitor in monitors {
                 if let match = monitor.currentPath.availableInterfaces.first(where: { $0.name == bsdName }) {
-                    interfacesByBSD[bsdName] = match
                     return match
                 }
             }
@@ -144,7 +124,7 @@ public final class InterfacePinnedPathProber: PathProber, @unchecked Sendable {
             resolved = resolveNWInterface(named: interface.bsdName)
         }
 
-        guard let nwInterface = resolved else {
+        guard !Task.isCancelled, let nwInterface = resolved, nwInterface.index == Int(interface.index) else {
             return ProbeResult(
                 interfaceName: interface.bsdName,
                 target: target,
@@ -168,6 +148,11 @@ public final class InterfacePinnedPathProber: PathProber, @unchecked Sendable {
         tcpOptions.connectionTimeout = max(1, Int(ceil(timeoutSeconds)))
         let parameters = NWParameters(tls: nil, tcp: tcpOptions)
         parameters.requiredInterface = nwInterface
+        if interface.unmeteredCandidate {
+            parameters.prohibitExpensivePaths = true
+            parameters.prohibitConstrainedPaths = true
+            parameters.prohibitedInterfaceTypes = [.cellular]
+        }
         parameters.allowLocalEndpointReuse = true
 
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(target.host), port: nwPort)
@@ -191,7 +176,8 @@ public final class InterfacePinnedPathProber: PathProber, @unchecked Sendable {
                 }
             }
 
-            connection.stateUpdateHandler = { state in
+            connection.stateUpdateHandler = { [weak connection] state in
+                guard let connection else { return }
                 switch state {
                 case .ready:
                     let duration = startInstant.duration(to: clock.now)

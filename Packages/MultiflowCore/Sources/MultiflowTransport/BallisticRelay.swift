@@ -9,19 +9,18 @@ public struct BallisticProfile: Codable, Hashable, Sendable {
         "525832b72ca1807b09a01c32e35e20e74e8dbf492d6f8359e37f45cee99c4d21")!
     public let host: String
     public let port: UInt16
-    public var endpoint: String { "\(host):\(port)" }
+    public var endpoint: String { host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)" }
 
     public init(host: String, port: UInt16) {
         self.host = host
         self.port = port
     }
 
-    public var valid: Bool {
-        guard port > 0, let ip = IPv4Address(host), ip.interface == nil,
-              ip.debugDescription == host else { return false }
-        let bytes = ip.rawValue
-        return bytes[0] == 10 || (bytes[0] == 172 && (16...31).contains(bytes[1]))
-            || (bytes[0] == 192 && bytes[1] == 168)
+    /// Original LAN-only profile policy.
+    public var valid: Bool { port > 0 && RelayScope(host) == .lan }
+
+    public var validEndpoint: Bool {
+        port > 0 && RelayScope(host) != .invalid
     }
 
     static func eligible(_ kind: InterfaceKind, expensive: Bool, constrained: Bool) -> Bool {
@@ -35,8 +34,8 @@ public enum BallisticState: Equatable, Sendable {
 }
 
 private enum ConnectionIssue: String, LocalizedError {
-    case invalid = "Enter a private IPv4 address and port 1–65535."
-    case wifi = "No active unmetered Wi-Fi with IPv4."
+    case invalid = "Enter an IPv4 or global IPv6 address and port 1–65535."
+    case wifi = "No compatible unmetered Wi-Fi route."
     case heartbeat = "No authenticated heartbeat ACK."
     var errorDescription: String? { rawValue }
 }
@@ -80,11 +79,11 @@ public enum BallisticRelay {
     }
 
     private static func session(_ profile: BallisticProfile, testOnly: Bool, update: Update) async throws {
-        guard profile.valid else { throw ConnectionIssue.invalid }
+        guard profile.validEndpoint else { throw ConnectionIssue.invalid }
         let snapshot = try await InterfaceDiscoveryService().discoverSnapshot()
         guard let wifi = snapshot.interfaces.first(where: {
             BallisticProfile.eligible($0.kind, expensive: $0.isExpensive, constrained: $0.isConstrained)
-                && $0.isRunning && $0.isUp && $0.primaryIPv4Address != nil
+                && PathReadiness($0, routes: snapshot.routing.routes, host: profile.host).candidate
         }) else { throw ConnectionIssue.wifi }
         try Task.checkCancellation()
         let psk = try RelayCredentialStore.loadPSK(account: "ballistic-lan")
@@ -94,7 +93,8 @@ public enum BallisticRelay {
         let client = TransportClient(configuration: config, origin: .remoteRelayInterfacePinned, relay: nil)
         let path = InterfacePinnedUDPPath(pathId: 1, label: "Ballistic Wi-Fi", interfaceName: wifi.bsdName,
                                           isMetered: false, relayHost: profile.host, relayPort: profile.port,
-                                          allowLoopbackWithoutNWInterface: false, requireUnmeteredWiFi: true)
+                                          allowLoopbackWithoutNWInterface: false, requireUnmeteredWiFi: true,
+                                          expectedIndex: wifi.index, expectedKind: .wifi)
         try await maintain(client: client, path: path, testOnly: testOnly, update: update)
     }
 

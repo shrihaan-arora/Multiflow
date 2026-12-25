@@ -179,8 +179,17 @@ public final class MultiflowAppState {
         isProbing = true
         defer { isProbing = false }
 
-        // Manual Probe action explicitly probes unmetered active uplinks even when automatic
-        // background probing is off; metered links still require explicit cellular opt-in.
+        // Re-check the current interface identity instead of passing an old BSD name as consent.
+        if !includeMeteredOptIn {
+            do {
+                try await connectionManager.checkVisiblePaths()
+                apply(snapshot: await connectionManager.snapshot())
+                statusBannerMessage = nil
+            } catch {
+                statusBannerMessage = "Probing failed: \(error.localizedDescription)"
+            }
+            return
+        }
         let currentInterfaces = state.interfaces.isEmpty ? (await connectionManager.snapshot()).interfaces : state.interfaces
         let explicitTargets: Set<String> = Set(
             currentInterfaces
@@ -355,20 +364,16 @@ public final class MultiflowAppState {
     // MARK: - Computed View Helpers
 
     public var visibleInterfaces: [ManagedInterfaceState] {
-        if showSystemInterfaces {
-            return state.interfaces
-        }
-        return state.interfaces.filter { item in
-            let info = item.info
-            let hasIP = info.primaryIPv4Address != nil || info.primaryIPv6Address != nil
-            if info.kind == .wifi || info.kind == .iPhoneUSB || info.kind == .cellular {
-                return true
-            }
-            if info.kind == .wiredEthernet {
-                return hasIP || info.isDefaultRoute || info.hasScopedDefaultRoute
-            }
-            return false
-        }
+        state.interfaces.filter { showSystemInterfaces || $0.info.kind.isExternalUplinkCandidate }
+    }
+
+    func refreshVisiblePaths() async {
+        guard !isProbing, !probePolicy.activeProbingEnabled else { return }
+        isProbing = true
+        defer { isProbing = false }
+        do { try await connectionManager.checkVisiblePaths() }
+        catch where !Task.isCancelled { statusBannerMessage = error.localizedDescription }
+        catch {}
     }
 
     public var overallHealthSummary: ConnectionHealth {

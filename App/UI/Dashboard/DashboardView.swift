@@ -4,6 +4,8 @@ import MultiflowCore
 /// Root macOS NavigationSplitView dashboard featuring a persistent left sidebar
 /// and dark graphite / blue-violet atmosphere.
 public struct DashboardView: View {
+    @AppStorage("checkVisiblePaths") private var checkVisiblePaths = true
+    @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var colorScheme
     @Bindable public var appState: MultiflowAppState
 
@@ -19,6 +21,16 @@ public struct DashboardView: View {
             ZStack {
                 backgroundCanvas
                 detailView
+            }
+            .task(id: "\(appState.selectedSection)-\(phase)-\(appState.state.isMonitoring)") {
+                guard phase != .background, appState.state.isMonitoring, checkVisiblePaths,
+                      ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+                      [.overview, .connections, .ballistic].contains(appState.selectedSection),
+                      !ProcessInfo.processInfo.arguments.contains("--snapshot") else { return }
+                while !Task.isCancelled {
+                    await appState.refreshVisiblePaths()
+                    do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                }
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {

@@ -344,6 +344,8 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
     private let host: String
     private let port: UInt16
     private let allowLoopbackWithoutNWInterface: Bool
+    private let expectedIndex: UInt32?
+    private let expectedKind: InterfaceKind?
     private let requireUnmeteredWiFi: Bool
     private var connection: NWConnection?
     private var health: TransportPathHealth = .initializing
@@ -377,7 +379,9 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         relayHost: String,
         relayPort: UInt16,
         allowLoopbackWithoutNWInterface: Bool = true,
-        requireUnmeteredWiFi: Bool = false
+        requireUnmeteredWiFi: Bool = false,
+        expectedIndex: UInt32? = nil,
+        expectedKind: InterfaceKind? = nil
     ) {
         self.pathId = pathId
         self.label = label
@@ -386,6 +390,8 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         self.host = relayHost
         self.port = relayPort
         self.allowLoopbackWithoutNWInterface = allowLoopbackWithoutNWInterface
+        self.expectedIndex = expectedIndex
+        self.expectedKind = expectedKind
         self.requireUnmeteredWiFi = requireUnmeteredWiFi
     }
 
@@ -397,7 +403,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
 
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
-        if requireUnmeteredWiFi {
+        if requireUnmeteredWiFi || expectedKind == .wiredEthernet {
             params.prohibitExpensivePaths = true
             params.prohibitConstrainedPaths = true
             params.prohibitedInterfaceTypes = [.cellular]
@@ -414,6 +420,9 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             if requireUnmeteredWiFi && nwInterface.type != .wifi {
                 throw TransportPathError.interfaceBindingUnavailable(interfaceName)
             }
+            guard expectedIndex.map({ Int($0) == nwInterface.index }) ?? true,
+                  expectedKind.map({ $0 == .wifi ? nwInterface.type == .wifi : nwInterface.type == .wiredEthernet }) ?? true
+            else { throw TransportPathError.interfaceBindingUnavailable(interfaceName) }
             params.requiredInterface = nwInterface
         }
 

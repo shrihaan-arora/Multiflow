@@ -149,7 +149,7 @@ public struct NetworkTopologyView: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    StatusBadge(uplink.health.health.displayLabel, color: MultiflowTheme.Colors.healthColor(for: uplink.health.health))
+                    StatusBadge(uplink.evidenceLabel, color: MultiflowTheme.Colors.healthColor(for: uplink.health.health))
                 }
             }
             .padding(.horizontal, 10)

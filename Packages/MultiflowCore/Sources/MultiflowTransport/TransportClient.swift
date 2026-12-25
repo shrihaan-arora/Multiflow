@@ -30,6 +30,9 @@ public enum TransportClientError: Error, LocalizedError, Equatable {
 /// failover/recovery, and rich telemetry streaming.
 /// Works seamlessly against either an in-process `TransportRelay` OR an external UDP relay process.
 public actor TransportClient {
+    private var meter: BenchmarkMeter?
+    func measure(with meter: BenchmarkMeter) { self.meter = meter }
+
     private var configuration: TransportConfiguration
     private let origin: TransportEnvironmentOrigin
     private let relay: TransportRelay?
@@ -198,7 +201,9 @@ public actor TransportClient {
         // Send handshake wire frame across first eligible path (or direct in-process relay if none registered yet)
         let ackWireData: Data
         if let primaryPath = try? selectHandshakePath() {
+            try await meter?.reserve(primaryPath.interfaceName, bytes: initFrameWire.count)
             ackWireData = try await primaryPath.sendHandshake(initFrameWire, forwardToRelay: forwardClosure, timeoutSeconds: 3.0)
+            await meter?.reply(primaryPath.interfaceName, bytes: ackWireData.count)
         } else if let forwardClosure, let directAck = await forwardClosure(initFrameWire, 1) {
             ackWireData = directAck
         } else {
@@ -292,11 +297,16 @@ public actor TransportClient {
                 cipher: c2r
             ) else { continue }
 
+            do { try await meter?.reserve(link.interfaceName, bytes: wire.count) } catch { break }
             let outcome = await link.transmit(wireFrame: wire, packetSequence: pktSeq, forwardToRelay: forwardClosure)
             if case .delivered(let ackWire, let rttMs) = outcome,
                let ackWire,
                let decodedAck = try? FrameDecoder.decode(wireData: ackWire, cipher: r2c, requireEncryption: true),
+               decodedAck.header.frameType == .ack, decodedAck.header.sessionId == sid,
+               let ack = try? TransportAckPayload.decodeBinary(from: decodedAck.payload),
+               ack.acknowledgedPacketSequence == pktSeq, ack.receivedPathId == pid,
                await session.acceptIncomingPacketSequence(decodedAck.header.packetSequence) {
+                await meter?.reply(link.interfaceName, bytes: ackWire.count)
                 rtts[pid] = rttMs
             }
         }
@@ -373,7 +383,11 @@ public actor TransportClient {
         var attemptsRemaining: [UInt64: Int] = Dictionary(uniqueKeysWithValues: workItems.map { ($0.streamSequence, maxRetriesPerFrame + 1) })
         var hadFailoverOrRetry = false
 
+        let meter = self.meter
+        await meter?.beginBatch()
         while !pending.isEmpty {
+            try Task.checkCancellation()
+            if await meter?.finished == true { throw RunLimit.reached }
             var projectedMetrics = await collectPathMetrics()
             var nextRound: [QueuedFrame] = []
             var batchAssignments: [(QueuedFrame, [UInt8])] = []
@@ -426,7 +440,7 @@ public actor TransportClient {
             }
 
             if batchAssignments.isEmpty && !nextRound.isEmpty {
-                try? await Task.sleep(nanoseconds: 8_000_000)
+                try await Task.sleep(nanoseconds: 8_000_000)
                 pending = nextRound
                 continue
             }
@@ -483,13 +497,16 @@ public actor TransportClient {
                             return (tx.item, false, false, "Frame encode error")
                         }
 
+                        do {
+                            try await meter?.reserve(link.interfaceName, bytes: wire.count, retry: tx.isRetry)
+                        } catch { return (tx.item, false, false, nil) }
                         let outcome = await link.transmit(wireFrame: wire, packetSequence: tx.packetSequence, forwardToRelay: forwardClosure)
 
                         switch outcome {
-                        case .delivered(let ackWire, _):
+                        case .delivered(let ackWire, let latency):
                             guard let ackWire,
                                   let decodedAck = try? FrameDecoder.decode(wireData: ackWire, cipher: r2cCipher, requireEncryption: true),
-                                  decodedAck.header.frameType == .ack else {
+                                  decodedAck.header.sessionId == sid, decodedAck.header.frameType == .ack else {
                                 return (tx.item, false, false, "ACK authentication failed")
                             }
                             guard await session.acceptIncomingPacketSequence(decodedAck.header.packetSequence) else {
@@ -497,7 +514,11 @@ public actor TransportClient {
                             }
                             if let payload = try? TransportAckPayload.decodeBinary(from: decodedAck.payload),
                                payload.acknowledgedPacketSequence == tx.packetSequence,
+                               payload.receivedPathId == tx.pathId,
                                payload.acknowledgedStreamSequence == tx.item.streamSequence {
+                                await meter?.reply(link.interfaceName, bytes: ackWire.count)
+                                await meter?.credit(link.interfaceName, sequence: tx.item.streamSequence,
+                                                    bytes: tx.item.payload.count, rtt: latency)
                                 return (tx.item, true, false, nil)
                             }
                             return (tx.item, false, false, "ACK mismatch")
@@ -516,6 +537,8 @@ public actor TransportClient {
                 return collected
             }
 
+            try Task.checkCancellation()
+            if await meter?.finished == true { throw RunLimit.reached }
             var batchSuccesses = Set<UInt64>()
             for (item, ok, _, _) in results where ok {
                 batchSuccesses.insert(item.streamSequence)
@@ -591,7 +614,13 @@ public actor TransportClient {
                    cipher: session.clientToRelayCipher
                ) {
                 let forwardClosure = makeForwardClosure()
-                _ = await forwardTarget.transmit(wireFrame: closeWire, packetSequence: pktSeq, forwardToRelay: forwardClosure)
+                do {
+                    try await meter?.reserve(forwardTarget.interfaceName, bytes: closeWire.count, closing: true)
+                    let outcome = await forwardTarget.transmit(wireFrame: closeWire, packetSequence: pktSeq, forwardToRelay: forwardClosure)
+                    if case .delivered(let ack?, _) = outcome {
+                        await meter?.reply(forwardTarget.interfaceName, bytes: ack.count)
+                    }
+                } catch { /* Cancellation or exhausted budget: close locally. */ }
             }
         }
         if let sid = session?.sessionId {

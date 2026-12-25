@@ -50,7 +50,7 @@ struct MultiflowApp: App {
         } else {
             await appState.probeAllEligible(includeMeteredOptIn: false)
         }
-        try? await Task.sleep(nanoseconds: 4_000_000_000)
+        try? await Task.sleep(for: .seconds(args.contains("--history") ? 34 : 4))
 
         if let window = NSApp.windows.first, let view = window.contentView {
             view.layoutSubtreeIfNeeded()

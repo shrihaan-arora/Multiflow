@@ -3,6 +3,7 @@ import MultiflowCore
 
 /// Functional Settings screen wired directly to `MultiflowAppState`, `ConnectionManager`, and `NetworkMonitorService`.
 public struct SettingsView: View {
+    @AppStorage("checkVisiblePaths") private var checkVisiblePaths = true
     @Bindable public var appState: MultiflowAppState
 
     public init(appState: MultiflowAppState) {
@@ -59,6 +60,9 @@ public struct SettingsView: View {
                         Label("Monitoring & Active Probes", systemImage: "waveform.path.ecg")
                             .font(.headline)
 
+                        Toggle("Check unmetered routes while viewing Overview, Connections or Ballistic", isOn: $checkVisiblePaths)
+                        Text("Every 30 seconds using the selected IPv4 target or Cloudflare HTTPS on IPv6-only paths.")
+                            .font(.caption).foregroundStyle(.secondary)
                         Toggle(
                             "Enable Periodic Lightweight Unmetered Probing",
                             isOn: Binding(
