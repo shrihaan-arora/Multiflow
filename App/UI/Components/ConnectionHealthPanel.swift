@@ -23,7 +23,7 @@ public struct ConnectionHealthPanel: View {
 
     private var primaryFocus: ManagedInterfaceState? {
         interfaces.first(where: { $0.info.isDefaultRoute })
-            ?? interfaces.first(where: { $0.info.kind.isExternalUplinkCandidate && $0.health.health != .disconnected })
+            ?? interfaces.first(where: { $0.info.kind.isExternalUplinkCandidate && $0.info.linkReady })
             ?? interfaces.first(where: { $0.info.kind.isExternalUplinkCandidate })
     }
 
@@ -59,7 +59,7 @@ public struct ConnectionHealthPanel: View {
                     let healthColor = MultiflowTheme.Colors.healthColor(for: focus.health.health)
 
                     HStack(spacing: 6) {
-                        StatusBadge(focus.health.health.displayLabel, color: healthColor)
+                        StatusBadge(focus.evidenceLabel, color: healthColor)
                         StatusBadge(probeStatusLabel(probe?.status), color: probeStatusColor(probe?.status))
                         StatusBadge(origin.rawValue.capitalized, color: origin == .measured ? MultiflowTheme.Colors.cyanAccent : .secondary)
                         if focus.isMetered {

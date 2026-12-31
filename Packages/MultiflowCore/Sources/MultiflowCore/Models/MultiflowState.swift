@@ -12,7 +12,7 @@ public enum ConnectionHealth: String, Codable, Sendable, Equatable {
     public var displayLabel: String {
         switch self {
         case .disconnected: return "Disconnected"
-        case .connectingOrUnknown: return "Connecting / Unknown"
+        case .connectingOrUnknown: return "Unverified"
         case .healthy: return "Healthy"
         case .degraded: return "Degraded"
         case .unreachable: return "Unreachable"
@@ -192,7 +192,7 @@ public struct MultiflowState: Sendable, Equatable {
         interfaces.filter {
             $0.info.kind.isExternalUplinkCandidate &&
             $0.health.health != .disconnected &&
-            ($0.info.primaryIPv4Address != nil || $0.info.primaryIPv6Address != nil)
+            $0.info.linkReady
         }
     }
 

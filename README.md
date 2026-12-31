@@ -1,24 +1,57 @@
 # Multiflow
 
-**Multiflow** is a native macOS network intelligence and multipath connectivity application built in Swift and SwiftUI for Apple Silicon.
+**Multiflow** is a native macOS network intelligence and multipath connectivity application built in Swift and SwiftUI for Apple Silicon, paired with a standalone Rust relay (`Relay/multiflow-relay`).
 
-## What Currently Works (Milestones 0–10)
+> **Engineering Honesty:** Live system-wide VPN routing (`NEPacketTunnelProvider`) remains **disabled**, Sprint 17 physical Dell server deployment is **in progress**, and real-world simultaneous Wi-Fi + iPhone USB Internet bonding is **not yet physically verified**.
 
-- **Native Network Discovery & Read-Only Routing (`MultiflowCore`):** Dynamically identifies Wi-Fi, iPhone USB tethering, Ethernet, VPN, and internal system interfaces (`Network`, `SystemConfiguration`, `CoreWLAN`, `IOKit`, `getifaddrs`), alongside kernel default and scoped (`RTF_IFSCOPE`) routes (`sysctl NET_RT_DUMP`).
-- **Passive Counters & Interface-Pinned Probes (`MultiflowCore`):** Measures observed OS byte/packet rates (`IFMIB_IFDATA`) and executes interface-bound TCP handshake RTT/jitter/loss probes (`NWParameters.requiredInterface`) with cellular opt-in protection.
-- **ConnectionManager, Health Classification & Analytical Scheduler (`MultiflowCore`):** Tracks transitions (`MultiflowState`), avoids false captive-portal alerts, and computes transparent, read-only path recommendations (`TrafficScheduler`).
-- **Native macOS Dashboard (`Multiflow.app`):** Dark graphite SwiftUI dashboard with 7 sidebar views, Swift Charts live traffic graphs, expandable interface cards, dynamic topology visualizer, live transition logs, and extended opt-in Experimental Transport Lab (disabled by default).
-- **Hardened Multipath Protocol (`MultiflowTransport` — Milestones 6–13):** Authenticated Ed25519-pinned + X25519 + HKDF-SHA256 + PSK/HMAC handshake, Keychain/0600 credential store (`RelayCredentialStore`), v2 40-byte AAD wire header, 2048-bit sliding `ReplayWindow`, ChaCha20-Poly1305 AEAD, memory-bounded `ReassemblyBuffer`, sluggish-path-excluding `TransportPathScheduler`, and 7-scenario repeated benchmark harness (`mean`, `median`, `P95`, `CPU`, `RSS`).
-- **Deployable Linux Relay (`Relay/multiflow-relay` — Milestone 11):** Standalone Rust server (`Ubuntu 24.04` Dockerfile + GitHub Actions CI, `0600` key/PSK provisioning, graceful `SIGINT`/`SIGTERM`, RSS/CPU telemetry, `systemd` + `ufw` hardening) verified locally against macOS Swift over live UDP.
-- **Physical Readiness & System Integration Proposal (`Milestones 12–13`):** Automated physical vs simulated runner (`multiflow-validate --multipath-lab`) and complete `NEPacketTunnelProvider` feasibility architecture ([`Documentation/NETWORK_EXTENSION_FEASIBILITY.md`](Documentation/NETWORK_EXTENSION_FEASIBILITY.md)).
+## Architecture
 
-## What Is Still Experimental or Not Yet Implemented
+- **macOS Client (`App/`, `Packages/MultiflowCore`):**
+  - `MultiflowCore`: Dynamic interface discovery (`Network.framework`, `SystemConfiguration`, `IOKit`, `getifaddrs`), read-only routing table inspection (`NET_RT_DUMP`), passive `IFMIB_IFDATA` counters, interface-pinned probes, and `RelayScope` endpoint policy (including explicit Tailscale allowlist).
+  - `MultiflowTransport`: Authenticated Ed25519-pinned + X25519 + HKDF-SHA256 + PSK/HMAC handshake, ChaCha20-Poly1305 AEAD, 2048-bit `ReplayWindow`, memory-bounded `ReassemblyBuffer`, ACK-before-send waiter registration, `100ms` failure-wave coalescing, bounded exponential backoff (`recoverWithNetworkWake`), and consent-gated multipath scheduling.
+  - `PacketTunnel`: Standby `NEPacketTunnelProvider` system extension foundation with `PacketValidator` (`1280`-byte MTU), `BoundedPacketQueue`, `MultiflowPacketTransportAdapter`, `InnerAddressAssignment`, and `TunnelNetworkSettingsBuilder`.
+- **Ballistic Relay (`Relay/multiflow-relay`):** Standalone Rust UDP relay designed for an Ubuntu Server host (`ballistic`) with `0600` key/PSK provisioning, `systemd` hardening, and read-only diagnostics (`tools/remote-readiness/`).
+- **Remote Management Design (Sprint 17–18):**
+  - Tailscale overlay management (`100.64.0.0/10`) permitted **only** via explicit `trustedTailscaleHosts` allowlist; arbitrary CGNAT destinations remain `.invalid`, and `.virtualVPN` (`utun*`) interfaces remain excluded from physical multipath scheduling.
+  - Ethernet primary (`metric 100`) and optional Wi-Fi fallback (`metric 600`) design with timed rollback on the server (physical failover test still pending).
+  - Local dashboard (`BallisticMetrics.fetch(baseURL:)`) preserves secure loopback SSH port-forwarding (`http://127.0.0.1:8765/`) and requires `https://` for any non-loopback host.
 
-- **Not Yet System-Wide Bonding:** Multiflow does **not** install a VPN/`NEPacketTunnelProvider`, intercept system app packets, modify OS routing tables, or modify DNS.
-- **Physical iPhone USB + Remote Relay Field Run:** Local Wi-Fi monitoring/probing and cross-process Swift ↔ Rust UDP loopback transfers are verified; remote end-to-end Wi-Fi + iPhone USB bonding remains `BLOCKED` until a physical iPhone USB Personal Hotspot and remote Linux relay host are connected together.
+## Status Summary (Through Sprint 18)
 
-> **Engineering Honesty:** Summed interface counters represent observed OS interface activity, and local lab / loopback benchmarks do **not** claim real-world multi-ISP internet bonding until measured simultaneously across independent physical uplinks and a remote relay.
+| Area | Status | Notes |
+| --- | --- | --- |
+| Core discovery, routing, probes, UI | Implemented & Tested | `MultiflowCoreTests` passing |
+| Hardened v2 encrypted transport & ACK/wave reliability | Implemented & Tested | `MultiflowTransportTests` passing |
+| Standby `NEPacketTunnelProvider` & settings builder | Implemented & Tested | Live OS routing disabled (Apple entitlements required) |
+| Configurable relay endpoints, Tailscale allowlist, dashboard HTTPS policy | Implemented & Tested | Sprint 18 (`sprint18/remote-compatibility`) |
+| Read-only server audit utilities (`tools/remote-readiness/`) | Implemented & Tested | Sanitized, zero secrets logged |
+| Dell `ballistic` Tailscale / Wi-Fi / lid-close / Cockpit deployment | **Pending / In Progress** | Both Mac and Dell enrolled in Tailscale; remote SSH verification, relay bind fix, Wi-Fi fallback, lid-close, and Cockpit verification remain pending |
+| Simultaneous physical Wi-Fi + iPhone USB Internet bonding | **Unverified** | Blocked on physical USB hotspot, live TUN serve, and Apple entitlements |
 
-## Build, Test & Validation Commands
+## Security Model
 
-See [DEVELOPMENT.md](DEVELOPMENT.md).
+See [SECURITY.md](SECURITY.md). Highlights: CryptoKit & RustCrypto/Dalek primitives only, pinned Ed25519 relay identity, replay protection, zero embedded secrets, metered-USB opt-in consent, strict loopback-only HTTP for dashboard fetches, and sanitized read-only diagnostics.
+
+## Build & Testing
+
+See [DEVELOPMENT.md](DEVELOPMENT.md). Summary commands:
+
+```bash
+# Swift package tests
+swift test --package-path Packages/MultiflowCore
+
+# macOS app + system extension build & tests
+xcodebuild -project Multiflow.xcodeproj -scheme Multiflow -destination 'platform=macOS' build
+xcodebuild -project Multiflow.xcodeproj -scheme Multiflow -destination 'platform=macOS' test
+```
+
+## Documentation & Reports
+
+- [CHANGELOG.md](CHANGELOG.md)
+- [SECURITY.md](SECURITY.md)
+- [CODEX_STATUS.md](CODEX_STATUS.md)
+- [MULTIPATH_READINESS_REPORT.md](MULTIPATH_READINESS_REPORT.md)
+- [ANTIGRAVITY_REMOTE_AUDIT.md](ANTIGRAVITY_REMOTE_AUDIT.md)
+- [ANTIGRAVITY_RELIABILITY_FINDINGS.md](ANTIGRAVITY_RELIABILITY_FINDINGS.md)
+- [SPRINT18_HANDOFF_REPORT.md](SPRINT18_HANDOFF_REPORT.md)
+- [tools/remote-readiness/README.md](tools/remote-readiness/README.md)

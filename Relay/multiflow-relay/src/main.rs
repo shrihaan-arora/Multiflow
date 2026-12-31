@@ -1,3 +1,4 @@
+mod download;
 mod protocol;
 mod reassembly;
 mod replay;
@@ -74,6 +75,7 @@ impl Default for RelayConfig {
 }
 
 struct ActiveSession {
+    download: download::Download,
     c2r: CipherContext,
     r2c: CipherContext,
     replay_window: ReplayWindow,
@@ -149,6 +151,11 @@ impl RelayServer {
             return None;
         };
 
+        if now.duration_since(sess.last_activity) > Duration::from_secs(self.config.session_timeout_seconds) {
+            self.sessions.remove(&header.session_id);
+            return None;
+        }
+
         let (dec_header, plaintext) = match sess.c2r.open_frame(raw) {
             Ok(res) => res,
             Err(_) => {
@@ -168,6 +175,7 @@ impl RelayServer {
 
         let mut echoed_ts_nanos = 0u64;
         let mut close_after_ack = false;
+        let mut extension = None;
 
         match dec_header.frame_type {
             FrameType::Data => {
@@ -183,7 +191,9 @@ impl RelayServer {
                 }
             }
             FrameType::Control => {
-                if plaintext.len() == CONTROL_PAYLOAD_SIZE {
+                if plaintext.starts_with(b"MFD1") {
+                    extension = sess.download.respond(self.psk.is_some(), peer, dec_header.path_id, &plaintext, now);
+                } else if plaintext.len() == CONTROL_PAYLOAD_SIZE {
                     let cmd = u16::from_be_bytes([plaintext[0], plaintext[1]]);
                     if cmd == 0x0001 {
                         close_after_ack = true;
@@ -204,6 +214,14 @@ impl RelayServer {
             dec_header.path_id,
             echoed_ts_nanos,
         );
+        let mut extended;
+        let ack_payload: &[u8] = if let Some(extra) = extension {
+            extended = ack_payload.to_vec();
+            extended.extend_from_slice(&extra);
+            &extended
+        } else {
+            &ack_payload
+        };
         let ack_header = FrameHeader {
             magic: crate::protocol::MAGIC,
             version: crate::protocol::VERSION,
@@ -219,7 +237,7 @@ impl RelayServer {
             payload_length: ack_payload.len() as u16,
             reserved: 0,
         };
-        let ack_wire = sess.r2c.seal_frame(&ack_header, &ack_payload).ok()?;
+        let ack_wire = sess.r2c.seal_frame(&ack_header, ack_payload).ok()?;
 
         if close_after_ack {
             let sid = dec_header.session_id;
@@ -292,6 +310,7 @@ impl RelayServer {
 
         if let (true, Some((c2r, r2c))) = (accepted, ciphers_opt) {
             let sess = ActiveSession {
+                download: download::Download::default(),
                 c2r,
                 r2c,
                 replay_window: ReplayWindow::new(2048),
@@ -756,6 +775,60 @@ fn main() {
 mod tests {
     use super::*;
     use crate::protocol::{FrameHeader, FLAG_ENCRYPTED, MAGIC, VERSION};
+
+    #[test]
+    fn authenticated_control_replay_and_idle_expiry() {
+        let mut cfg = RelayConfig::default();
+        cfg.session_timeout_seconds = 5;
+        let signing = SigningKey::from_bytes(&rand::random());
+        let mut server = RelayServer::new(cfg, signing, Some(rand::random::<[u8; 32]>().to_vec())).unwrap();
+        let peer = "127.0.0.1:4751".parse().unwrap();
+        let ctx = || CipherContext { key: rand::random(), salt: rand::random() };
+        let session = ActiveSession {
+            download: download::Download::default(),
+            c2r: ctx(),
+            r2c: ctx(),
+            replay_window: ReplayWindow::new(2048),
+            reassembly: ReassemblyBuffer::new(32, 65536, 100),
+            outgoing_ack_seq: 0,
+            last_activity: Instant::now(),
+            observed_paths: HashMap::new(),
+            received_frames: 0,
+            invalid_frames: 0,
+            replayed_frames: 0,
+            reconstructed_bytes: 0,
+            reconstructed_hasher: Sha256::new(),
+        };
+        let mut header = FrameHeader {
+            magic: MAGIC, version: VERSION, frame_type: FrameType::Control, flags: FLAG_ENCRYPTED,
+            path_id: 1, fragment_index: 0, fragment_count: 1, session_id: 10,
+            packet_sequence: 1, stream_sequence: 0, message_id: 0, payload_length: 0, reserved: 0,
+        };
+        let mut request = [0u8; 64];
+        request[..5].copy_from_slice(b"MFD1\x01");
+        request[5..9].copy_from_slice(&2400u32.to_be_bytes());
+        request[10] = 5;
+        let wire = session.c2r.seal_frame(&header, &request).unwrap();
+        server.sessions.insert(10, session);
+        let grant = server.handle_datagram(&wire, peer).unwrap();
+        assert!(grant.len() <= wire.len());
+        let (_, body) = server.sessions[&10].r2c.open_frame(&grant).unwrap();
+        request[4] = 2;
+        request[5..9].copy_from_slice(&1200u32.to_be_bytes());
+        request[11..27].copy_from_slice(&body[47..63]);
+        header.packet_sequence = 2;
+        let pull = server.sessions[&10].c2r.seal_frame(&header, &request).unwrap();
+        let mut damaged = pull.clone();
+        damaged[50] ^= 1;
+        assert!(server.handle_datagram(&damaged, peer).is_none());
+        assert_eq!(server.handle_datagram(&pull, peer).unwrap().len(), 1297);
+        assert!(server.handle_datagram(&pull, peer).is_none());
+        server.sessions.get_mut(&10).unwrap().last_activity = Instant::now() - Duration::from_secs(6);
+        header.packet_sequence = 3;
+        let stale = server.sessions[&10].c2r.seal_frame(&header, &request).unwrap();
+        assert!(server.handle_datagram(&stale, peer).is_none());
+        assert!(server.sessions.is_empty());
+    }
 
     #[test]
     fn test_replay_window_bounds() {

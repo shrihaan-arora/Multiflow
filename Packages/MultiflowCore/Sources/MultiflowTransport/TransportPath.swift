@@ -344,6 +344,9 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
     private let host: String
     private let port: UInt16
     private let allowLoopbackWithoutNWInterface: Bool
+    private let expectedIndex: UInt32?
+    private let expectedKind: InterfaceKind?
+    private let requireUnmeteredWiFi: Bool
     private var connection: NWConnection?
     private var health: TransportPathHealth = .initializing
     private var minRTTMs: Double = 1000.0
@@ -352,6 +355,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
     private var lastRTTMs: Double?
     private var cwnd: Int = 24
     private var consecutiveFailures: Int = 0
+    private var lastFailureWaveAt: ContinuousClock.Instant?
     private var framesSent: UInt64 = 0
     private var framesDelivered: UInt64 = 0
     private var framesDropped: UInt64 = 0
@@ -361,8 +365,11 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
     private var observedThroughputBps: Double = 1_500_000
     private var lastActivityAt: Date?
 
+    private var ackTimeouts: [UInt64: Task<Void, Never>] = [:]
+    var pendingTimeoutCount: Int { ackTimeouts.count }
     private var pendingAckContinuations: [UInt64: CheckedContinuation<Data, Error>] = [:]
     private var pendingHandshakeContinuation: CheckedContinuation<Data, Error>?
+    private var inboundDatagramHandler: (@Sendable (Data, UInt8) async -> Void)?
     private var isReceiveLoopRunning = false
     private let queue = DispatchQueue(label: "com.multiflow.transport.udp", qos: .userInitiated)
 
@@ -373,7 +380,10 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         isMetered: Bool,
         relayHost: String,
         relayPort: UInt16,
-        allowLoopbackWithoutNWInterface: Bool = true
+        allowLoopbackWithoutNWInterface: Bool = true,
+        requireUnmeteredWiFi: Bool = false,
+        expectedIndex: UInt32? = nil,
+        expectedKind: InterfaceKind? = nil
     ) {
         self.pathId = pathId
         self.label = label
@@ -382,6 +392,9 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         self.host = relayHost
         self.port = relayPort
         self.allowLoopbackWithoutNWInterface = allowLoopbackWithoutNWInterface
+        self.expectedIndex = expectedIndex
+        self.expectedKind = expectedKind
+        self.requireUnmeteredWiFi = requireUnmeteredWiFi
     }
 
     public func connect(timeoutSeconds: TimeInterval = 3.0) async throws {
@@ -392,8 +405,13 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
 
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
+        if requireUnmeteredWiFi || expectedKind == .wiredEthernet {
+            params.prohibitExpensivePaths = true
+            params.prohibitConstrainedPaths = true
+            params.prohibitedInterfaceTypes = [.cellular]
+        }
 
-        if interfaceName == "lo0" && allowLoopbackWithoutNWInterface {
+        if interfaceName == "lo0" && allowLoopbackWithoutNWInterface && !requireUnmeteredWiFi {
             osBindingConfirmed = true
         } else {
             guard let nwInterface = await Self.discoverNWInterface(named: interfaceName, timeoutSeconds: 1.5) else {
@@ -401,6 +419,12 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
                 health = .failed
                 throw TransportPathError.interfaceBindingUnavailable(interfaceName)
             }
+            if requireUnmeteredWiFi && nwInterface.type != .wifi {
+                throw TransportPathError.interfaceBindingUnavailable(interfaceName)
+            }
+            guard expectedIndex.map({ Int($0) == nwInterface.index }) ?? true,
+                  expectedKind.map({ $0 == .wifi ? nwInterface.type == .wifi : nwInterface.type == .wiredEthernet }) ?? true
+            else { throw TransportPathError.interfaceBindingUnavailable(interfaceName) }
             params.requiredInterface = nwInterface
         }
 
@@ -419,7 +443,8 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
                 }
             }
 
-            conn.stateUpdateHandler = { state in
+            conn.stateUpdateHandler = { [weak conn] state in
+                guard let conn else { return }
                 switch state {
                 case .ready:
                     let actualBSD = conn.currentPath?.availableInterfaces.first?.name
@@ -450,8 +475,21 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         }
 
         osBindingConfirmed = true
+        consecutiveFailures = 0
+        lastFailureWaveAt = nil
         health = .active
         startReceiveLoop(on: conn)
+    }
+
+    public func setInboundDatagramHandler(_ handler: (@Sendable (Data, UInt8) async -> Void)?) {
+        inboundDatagramHandler = handler
+    }
+
+    public func sendRawDatagram(_ wireFrame: Data) async throws {
+        guard let conn = connection, health != .disconnected else {
+            throw TransportPathError.pathDisconnected("UDP path \(interfaceName) not connected")
+        }
+        try await sendDatagram(wireFrame, over: conn)
     }
 
     public func setConnected(_ connected: Bool) async {
@@ -460,6 +498,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             failAllPending(with: TransportPathError.pathDisconnected("Manually disconnected \(interfaceName)"))
         } else if connection != nil {
             consecutiveFailures = 0
+            lastFailureWaveAt = nil
             cwnd = 4
             health = .recovering
         }
@@ -474,17 +513,30 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             throw TransportPathError.pathDisconnected("UDP path \(interfaceName) not connected")
         }
 
-        try await sendDatagram(handshakeFrameWire, over: conn)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if let existing = pendingHandshakeContinuation {
+                    pendingHandshakeContinuation = nil
+                    existing.resume(throwing: TransportPathError.handshakeTimedOut)
+                }
+                pendingHandshakeContinuation = continuation
 
-        return try await withCheckedThrowingContinuation { continuation in
-            if let existing = pendingHandshakeContinuation {
-                existing.resume(throwing: TransportPathError.handshakeTimedOut)
+                conn.send(content: handshakeFrameWire, completion: .contentProcessed { [weak self] error in
+                    if let error {
+                        Task {
+                            await self?.failPendingHandshake(with: error)
+                        }
+                    }
+                })
+
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    await self?.expirePendingHandshake()
+                }
             }
-            pendingHandshakeContinuation = continuation
-
+        } onCancel: {
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.expirePendingHandshake()
+                await self?.failPendingHandshake(with: CancellationError())
             }
         }
     }
@@ -540,6 +592,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             framesDelivered += 1
             bytesDelivered += UInt64(wireFrame.count)
             consecutiveFailures = 0
+            lastFailureWaveAt = nil
             cwnd = min(64, cwnd + 1)
             lastActivityAt = Date()
             health = .active
@@ -549,13 +602,27 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
                 jitterMs = jitterMs + (abs(rttMs - prev) - jitterMs) / 16.0
             }
             lastRTTMs = rttMs
-            observedThroughputBps = Double(wireFrame.count) / max(0.0005, rttMs / 1000.0)
+            // A download control is small, but its encrypted response carries the actual chunk.
+            // Avoid replacing a data sample with a heartbeat or overreacting to a single RTT.
+            let exchanged = max(wireFrame.count, ack.count)
+            if exchanged >= 256 {
+                let sample = Double(exchanged) / max(0.0005, rttMs / 1000.0)
+                observedThroughputBps = observedThroughputBps * 0.8 + sample * 0.2
+            }
 
             return .delivered(ackWireData: ack, rttMilliseconds: rttMs)
         } catch {
             framesDropped += 1
-            consecutiveFailures += 1
-            cwnd = max(2, cwnd / 2)
+            guard health != .disconnected, connection != nil else {
+                return .pathDisconnected(reason: error.localizedDescription)
+            }
+            let now = clock.now
+            let isNewWave = lastFailureWaveAt.map { $0.duration(to: now) >= .milliseconds(100) } ?? true
+            if isNewWave {
+                consecutiveFailures += 1
+                cwnd = max(2, cwnd / 2)
+                lastFailureWaveAt = now
+            }
             health = consecutiveFailures >= 3 ? .failed : .degraded
             return .droppedInTransit(reason: error.localizedDescription)
         }
@@ -566,6 +633,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         failAllPending(with: TransportPathError.pathDisconnected("Path closed"))
         connection?.cancel()
         connection = nil
+        lastFailureWaveAt = nil
         health = .disconnected
     }
 
@@ -595,7 +663,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         }
     }
 
-    private func handleIncomingDatagram(_ data: Data) {
+    internal func handleIncomingDatagram(_ data: Data) {
         guard data.count >= FrameHeader.wireSize else { return }
         let magic = data.readBigEndianUInt16(at: 0)
         guard magic == FrameHeader.magic else { return }
@@ -612,8 +680,17 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         if frameTypeByte == FrameType.ack.rawValue {
             // Relay places the client's acknowledgedPacketSequence in ACK.header.streamSequence [24..31]
             let ackedPktSeq = data.readBigEndianUInt64(at: 24)
+            ackTimeouts.removeValue(forKey: ackedPktSeq)?.cancel()
             if let cont = pendingAckContinuations.removeValue(forKey: ackedPktSeq) {
                 cont.resume(returning: data)
+            }
+            return
+        }
+
+        if let handler = inboundDatagramHandler {
+            let pid = pathId
+            Task {
+                await handler(data, pid)
             }
         }
     }
@@ -624,18 +701,50 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         over conn: NWConnection,
         timeoutSeconds: TimeInterval
     ) async throws -> Data {
-        try await sendDatagram(wireFrame, over: conn)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if let existing = pendingAckContinuations.removeValue(forKey: packetSequence) {
+                    existing.resume(throwing: TransportPathError.pathDisconnected("Superseded ACK waiter for pkt \(packetSequence)"))
+                }
+                pendingAckContinuations[packetSequence] = continuation
 
-        return try await withCheckedThrowingContinuation { continuation in
-            pendingAckContinuations[packetSequence] = continuation
+                conn.send(content: wireFrame, completion: .contentProcessed { [weak self] error in
+                    if let error {
+                        Task {
+                            await self?.failPendingAck(packetSequence: packetSequence, with: error)
+                        }
+                    }
+                })
+
+                ackTimeouts.removeValue(forKey: packetSequence)?.cancel()
+                ackTimeouts[packetSequence] = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(timeoutSeconds)) } catch { return }
+                    await self?.expirePendingAck(packetSequence: packetSequence)
+                }
+            }
+        } onCancel: {
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.expirePendingAck(packetSequence: packetSequence)
+                await self?.failPendingAck(packetSequence: packetSequence, with: CancellationError())
             }
         }
     }
 
+    private func failPendingAck(packetSequence: UInt64, with error: Error) {
+        ackTimeouts.removeValue(forKey: packetSequence)?.cancel()
+        if let cont = pendingAckContinuations.removeValue(forKey: packetSequence) {
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func failPendingHandshake(with error: Error) {
+        if let cont = pendingHandshakeContinuation {
+            pendingHandshakeContinuation = nil
+            cont.resume(throwing: error)
+        }
+    }
+
     private func expirePendingAck(packetSequence: UInt64) {
+        ackTimeouts.removeValue(forKey: packetSequence)
         if let cont = pendingAckContinuations.removeValue(forKey: packetSequence) {
             cont.resume(throwing: TransportPathError.pathDisconnected("ACK timeout for pkt \(packetSequence)"))
         }
@@ -653,6 +762,8 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
             pendingHandshakeContinuation = nil
             hCont.resume(throwing: error)
         }
+        for timer in ackTimeouts.values { timer.cancel() }
+        ackTimeouts.removeAll()
         let all = pendingAckContinuations
         pendingAckContinuations.removeAll()
         for (_, cont) in all {
@@ -690,7 +801,7 @@ public actor InterfacePinnedUDPPath: TransportPathLink {
         }
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
+        while Date() < deadline && !Task.isCancelled {
             for m in monitors {
                 if let match = m.currentPath.availableInterfaces.first(where: { $0.name == bsdName }) {
                     return match

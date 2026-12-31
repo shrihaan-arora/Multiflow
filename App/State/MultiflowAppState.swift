@@ -11,6 +11,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case traffic = "Traffic"
     case topology = "Topology"
     case scheduling = "Scheduling"
+    case ballistic = "Ballistic"
     case logs = "Logs"
     case settings = "Settings"
 
@@ -23,6 +24,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
         case .traffic: return "chart.xyaxis.line"
         case .topology: return "point.3.connected.trianglepath.dotted"
         case .scheduling: return "slider.horizontal.3"
+        case .ballistic: return "server.rack"
         case .logs: return "list.bullet.rectangle"
         case .settings: return "gearshape"
         }
@@ -72,6 +74,7 @@ public struct TrafficHistoryPoint: Identifiable, Sendable, Equatable {
 @MainActor
 @Observable
 public final class MultiflowAppState {
+    let ballistic = BallisticConnection()
     public private(set) var state: MultiflowState = MultiflowState()
     public var selectedSection: SidebarSection = .overview
     public private(set) var aggregateTrafficHistory: [TrafficHistoryPoint] = []
@@ -89,6 +92,7 @@ public final class MultiflowAppState {
     public private(set) var isRefreshing: Bool = false
     public private(set) var isProbing: Bool = false
     public private(set) var statusBannerMessage: String?
+    public let tunnelStatusManager = TunnelStatusManager()
 
     // Experimental Milestones 7-13 Multipath Transport Lab (strictly opt-in, disabled by default)
     public var isExperimentalTransportEnabled: Bool = false
@@ -122,6 +126,7 @@ public final class MultiflowAppState {
             enablePeriodicSampling: true
         )
         apply(snapshot: await connectionManager.snapshot())
+        await tunnelStatusManager.refreshStatus()
 
         subscriptionTask = Task { [weak self, connectionManager] in
             for await snapshot in connectionManager.stateUpdates() {
@@ -133,6 +138,7 @@ public final class MultiflowAppState {
 
     /// Cancels UI stream subscription and stops `ConnectionManager` background loops cleanly.
     public func stop() async {
+        ballistic.stop()
         subscriptionTask?.cancel()
         subscriptionTask = nil
         await connectionManager.stopMonitoring()
@@ -173,8 +179,17 @@ public final class MultiflowAppState {
         isProbing = true
         defer { isProbing = false }
 
-        // Manual Probe action explicitly probes unmetered active uplinks even when automatic
-        // background probing is off; metered links still require explicit cellular opt-in.
+        // Re-check the current interface identity instead of passing an old BSD name as consent.
+        if !includeMeteredOptIn {
+            do {
+                try await connectionManager.checkVisiblePaths()
+                apply(snapshot: await connectionManager.snapshot())
+                statusBannerMessage = nil
+            } catch {
+                statusBannerMessage = "Probing failed: \(error.localizedDescription)"
+            }
+            return
+        }
         let currentInterfaces = state.interfaces.isEmpty ? (await connectionManager.snapshot()).interfaces : state.interfaces
         let explicitTargets: Set<String> = Set(
             currentInterfaces
@@ -349,20 +364,16 @@ public final class MultiflowAppState {
     // MARK: - Computed View Helpers
 
     public var visibleInterfaces: [ManagedInterfaceState] {
-        if showSystemInterfaces {
-            return state.interfaces
-        }
-        return state.interfaces.filter { item in
-            let info = item.info
-            let hasIP = info.primaryIPv4Address != nil || info.primaryIPv6Address != nil
-            if info.kind == .wifi || info.kind == .iPhoneUSB || info.kind == .cellular {
-                return true
-            }
-            if info.kind == .wiredEthernet {
-                return hasIP || info.isDefaultRoute || info.hasScopedDefaultRoute
-            }
-            return false
-        }
+        state.interfaces.filter { showSystemInterfaces || $0.info.kind.isExternalUplinkCandidate }
+    }
+
+    func refreshVisiblePaths() async {
+        guard !isProbing, !probePolicy.activeProbingEnabled else { return }
+        isProbing = true
+        defer { isProbing = false }
+        do { try await connectionManager.checkVisiblePaths() }
+        catch where !Task.isCancelled { statusBannerMessage = error.localizedDescription }
+        catch {}
     }
 
     public var overallHealthSummary: ConnectionHealth {

@@ -33,7 +33,7 @@ public struct ConnectionsView: View {
                     }
                 } else {
                     VStack(spacing: MultiflowTheme.Spacing.sm) {
-                        ForEach(appState.visibleInterfaces) { item in
+                        ForEach(appState.visibleInterfaces.filter { $0.info.linkReady }) { item in
                             NetworkInterfaceCard(
                                 item: item,
                                 showInBits: appState.showTrafficInBits,
@@ -45,6 +45,7 @@ public struct ConnectionsView: View {
                             }
                         }
                     }
+                    InactiveAdapters(appState: appState)
                 }
             }
             .padding(MultiflowTheme.Spacing.lg)
@@ -175,6 +176,23 @@ public struct TrafficView: View {
                 }
             }
             .padding(MultiflowTheme.Spacing.lg)
+        }
+    }
+}
+
+struct InactiveAdapters: View {
+    let appState: MultiflowAppState
+
+    var body: some View {
+        let inactive = appState.visibleInterfaces.filter { !$0.info.linkReady }
+        if !inactive.isEmpty {
+            DisclosureGroup("Inactive adapters (\(inactive.count))") {
+                ForEach(inactive) { item in
+                    LabeledContent("\(item.info.displayName) · \(item.id)", value: item.info.linkLabel)
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
         }
     }
 }

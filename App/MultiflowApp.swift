@@ -45,8 +45,12 @@ struct MultiflowApp: App {
             return
         }
         let outputPath = args[flagIdx + 1]
-        await appState.probeAllEligible(includeMeteredOptIn: false)
-        try? await Task.sleep(nanoseconds: 4_000_000_000)
+        if args.contains("--ballistic") {
+            appState.selectedSection = .ballistic
+        } else {
+            await appState.probeAllEligible(includeMeteredOptIn: false)
+        }
+        try? await Task.sleep(for: .seconds(args.contains("--history") ? 34 : 4))
 
         if let window = NSApp.windows.first, let view = window.contentView {
             view.layoutSubtreeIfNeeded()

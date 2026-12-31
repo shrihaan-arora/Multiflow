@@ -7,6 +7,49 @@ public actor NetworkMonitorService {
     private let pathProber: any PathProber
     private var throughputCalculator = ThroughputCalculator()
     private var probeCalculator = ProbeStatisticsCalculator()
+    private var identities: [String: LinkIdentity] = [:]
+
+    private struct LinkIdentity: Equatable {
+        let index: UInt32
+        let kind: InterfaceKind
+        let addresses: [IPAddressInfo]
+        let gateway4: String?
+        let gateway6: String?
+        let primary: Bool
+        let scoped: Bool
+
+        init(_ info: NetworkInterfaceInfo) {
+            index = info.index
+            kind = info.kind
+            addresses = info.addresses.sorted { $0.address < $1.address }
+            gateway4 = info.ipv4Gateway
+            gateway6 = info.ipv6Gateway
+            primary = info.isDefaultRoute
+            scoped = info.hasScopedDefaultRoute
+        }
+    }
+
+    /// Separate from background policy. Never opt in metered links on the user's behalf.
+    public func checkVisiblePaths(_ paths: [PathReadiness]) async {
+        let prober = pathProber
+        let timeout = policy.probeTimeoutSeconds
+        await withTaskGroup(of: (NetworkInterfaceInfo, ProbeResult).self) { group in
+            for path in paths {
+                guard let available = path.probeTarget else { continue }
+                let target = path.default4 && path.info.hasIPv4 ? policy.target : available
+                group.addTask {
+                    let result = await prober.probe(interface: path.info, target: target, timeoutSeconds: timeout)
+                    return (path.info, result)
+                }
+            }
+            for await (info, result) in group where !Task.isCancelled {
+                if identities[info.bsdName] == LinkIdentity(info) {
+                    probeCalculator.record(result)
+                }
+            }
+        }
+    }
+
     private var policy: ProbePolicy
     private var lastMonitorSnapshot: NetworkMonitorSnapshot?
 
@@ -35,8 +78,10 @@ public actor NetworkMonitorService {
         let rawSamples = try await counterSource.readCounters()
         let ratesByBSD = throughputCalculator.process(samples: rawSamples)
 
-        let trackedNames = Set(interfaces.map(\.bsdName))
-        probeCalculator.pruneMissingInterfaces(keeping: trackedNames)
+        let current = Dictionary(uniqueKeysWithValues: interfaces.filter(\.linkReady).map { ($0.bsdName, LinkIdentity($0)) })
+        let unchanged = current.keys.filter { identities[$0] == nil || current[$0] == identities[$0] }
+        probeCalculator.pruneMissingInterfaces(keeping: Set(unchanged))
+        identities = current
 
         var combined: [String: InterfaceMetricsSnapshot] = [:]
         for iface in interfaces {

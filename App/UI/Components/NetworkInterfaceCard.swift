@@ -66,7 +66,7 @@ public struct NetworkInterfaceCard: View {
 
                     Spacer()
 
-                    StatusBadge(item.health.health.displayLabel, color: healthColor)
+                    StatusBadge(item.evidenceLabel, color: healthColor)
                 }
 
                 if isExpanded {

@@ -150,12 +150,21 @@ public actor ConnectionManager {
         )
     }
 
+    public func checkVisiblePaths() async throws {
+        let snapshot = try await discoveryService.discoverSnapshot()
+        try Task.checkCancellation()
+        let paths = snapshot.interfaces.map { PathReadiness($0, routes: snapshot.routing.routes, host: "") }
+        await monitorService.checkVisiblePaths(paths)
+        try Task.checkCancellation()
+        _ = try await refreshState()
+    }
+
     /// Triggers an on-demand probe for one interface (requiring opt-in if metered).
     @discardableResult
     public func probeInterface(bsdName: String, explicitOptIn: Bool = false) async throws -> MultiflowState {
         let discoverySnapshot = try await discoveryService.discoverSnapshot()
         if let target = discoverySnapshot.interfaces.first(where: { $0.bsdName == bsdName }) {
-            _ = await monitorService.probeInterface(target, explicitOptIn: explicitOptIn)
+            _ = await monitorService.probeInterface(target, explicitOptIn: explicitOptIn || target.unmeteredCandidate)
         }
         return await handleDiscoverySnapshot(discoverySnapshot, runEligibleProbes: false)
     }

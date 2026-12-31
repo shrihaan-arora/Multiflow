@@ -104,6 +104,7 @@ public final class SystemInterfaceDiscovery: InterfaceDataSource, @unchecked Sen
             let mib = mibData[bsdName]
 
             let index = addrInfo?.index ?? UInt32(if_nametoindex(bsdName))
+            guard index != 0 else { continue } // Ignore remembered services after unplug.
             let isWifiCandidate = (scMeta?.type == (kSCNetworkInterfaceTypeIEEE80211 as String)) ||
                 (pathSnapshot.hintsByBSD[bsdName] == .wifi)
 
@@ -142,7 +143,7 @@ public final class SystemInterfaceDiscovery: InterfaceDataSource, @unchecked Sen
                     scInterfaceType: scMeta?.type,
                     hardwareAddress: addrInfo?.macAddress ?? scMeta?.macAddress,
                     isUp: addrInfo?.isUp ?? false,
-                    isRunning: addrInfo?.isRunning ?? false,
+                    isRunning: dynamicConfig.linkActive[bsdName] ?? addrInfo?.isRunning ?? false,
                     isLoopback: addrInfo?.isLoopback ?? false,
                     isPointToPoint: addrInfo?.isPointToPoint ?? false,
                     isAppleUSBDevice: isAppleUSB,
@@ -241,6 +242,7 @@ public final class SystemInterfaceDiscovery: InterfaceDataSource, @unchecked Sen
 
     private struct DynamicStoreMetadata {
         var byInterface: [String: DynamicInterfaceConfig] = [:]
+        var linkActive: [String: Bool] = [:]
         var globalDNSServers: [String] = []
     }
 
@@ -248,6 +250,16 @@ public final class SystemInterfaceDiscovery: InterfaceDataSource, @unchecked Sen
         var meta = DynamicStoreMetadata()
         guard let store = SCDynamicStoreCreate(nil, "com.multiflow.discovery" as CFString, nil, nil) else {
             return meta
+        }
+
+        if let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Interface/[^/]+/Link" as CFString) as? [String] {
+            for key in keys {
+                let parts = key.split(separator: "/")
+                if parts.count == 5, let link = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+                   let active = link["Active"] as? Bool {
+                    meta.linkActive[String(parts[3])] = active
+                }
+            }
         }
 
         // Global DNS fallback

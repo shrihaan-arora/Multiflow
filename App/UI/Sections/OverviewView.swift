@@ -95,7 +95,7 @@ public struct OverviewView: View {
                             columns: [GridItem(.adaptive(minimum: 340), spacing: MultiflowTheme.Spacing.sm)],
                             spacing: MultiflowTheme.Spacing.sm
                         ) {
-                            ForEach(appState.visibleInterfaces) { iface in
+                            ForEach(appState.visibleInterfaces.filter { $0.info.linkReady }) { iface in
                                 NetworkInterfaceCard(
                                     item: iface,
                                     showInBits: appState.showTrafficInBits,
@@ -108,6 +108,7 @@ public struct OverviewView: View {
                             }
                         }
                     }
+                    InactiveAdapters(appState: appState)
                 }
 
                 // 4. Scheduling Intelligence + Visual Topology
