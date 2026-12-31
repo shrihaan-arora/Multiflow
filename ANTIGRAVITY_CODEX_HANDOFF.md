@@ -5,7 +5,7 @@ Read-only audit of the Ubuntu relay host (`ballistic`) and Multiflow Swift clien
 ## Server Actions (In Progress via Sprint 17 Launcher)
 1. **[CRITICAL]** Fix `multiflow-relay.service` bind address mismatch (`AddrNotAvailable` after DHCP lease drift).
 2. **[CRITICAL]** Add `/etc/systemd/logind.conf.d/99-ballistic.conf` (`HandleLidSwitch*=ignore`) and disable suspend/hibernation.
-3. **[PENDING]** Complete Tailscale enrollment on `ballistic` with restricted ACLs (`<MAC_TAILSCALE_IP>` → `<BALLISTIC_TAILSCALE_IP>` TCP `22`).
+3. **[PENDING]** Both Mac and Dell (`ballistic`) are enrolled in Tailscale; complete remote SSH verification over Tailscale with restricted ACLs (`<MAC_TAILSCALE_IP>` → `<BALLISTIC_TAILSCALE_IP>` TCP `22`).
 4. **[HIGH]** Configure `wlp18s0b1` Wi-Fi backup (`metric 600` behind Ethernet `metric 100`) with timed rollback and `optional: true`.
 5. **[MEDIUM]** Install `smartmontools` and `lm-sensors` for HDD and thermal monitoring.
 6. **[HIGH]** Verify BIOS `AC Recovery = Power On` (battery removed).

@@ -25,7 +25,7 @@
 | Standby `NEPacketTunnelProvider` & settings builder | Implemented & Tested | Live OS routing disabled (Apple entitlements required) |
 | Configurable relay endpoints, Tailscale allowlist, dashboard HTTPS policy | Implemented & Tested | Sprint 18 (`sprint18/remote-compatibility`) |
 | Read-only server audit utilities (`tools/remote-readiness/`) | Implemented & Tested | Sanitized, zero secrets logged |
-| Dell `ballistic` Tailscale / Wi-Fi / lid-close / Cockpit deployment | **Pending / In Progress** | Physical verification not yet completed |
+| Dell `ballistic` Tailscale / Wi-Fi / lid-close / Cockpit deployment | **Pending / In Progress** | Both Mac and Dell enrolled in Tailscale; remote SSH verification, relay bind fix, Wi-Fi fallback, lid-close, and Cockpit verification remain pending |
 | Simultaneous physical Wi-Fi + iPhone USB Internet bonding | **Unverified** | Blocked on physical USB hotspot, live TUN serve, and Apple entitlements |
 
 ## Security Model
