@@ -16,14 +16,14 @@ jobs:
     timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      MULTIFLOW_RELAY_BIN: ${{ github.workspace }}/relay-checkpoint/Relay/multiflow-relay/target/debug/multiflow-relay
+      PINNED_RELAY_BIN: ${{ github.workspace }}/relay-checkpoint/Relay/multiflow-relay/target/debug/multiflow-relay
     steps:
       - name: Check out Swift checkpoint and CI workflow
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Check out pinned Rust checkpoint separately
+      - name: Check out pinned Rust checkpoint separately (for localhost_packet_lab / mock_tun_worker)
         uses: actions/checkout@v4
         with:
           ref: 0c98b3fb3bd28f5ca52cb9667c9a4b739e276ffd
@@ -38,21 +38,21 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Test and build pinned Rust relay
+      - name: Test and build current Relay/multiflow-relay (bidirectional download support)
+        working-directory: Relay/multiflow-relay
+        run: |
+          cargo test --locked
+          cargo build --locked
+          test -x target/debug/multiflow-relay
+
+      - name: Test and build pinned Rust relay checkpoint (0c98b3f)
         working-directory: relay-checkpoint/Relay/multiflow-relay
         run: |
           cargo test --locked
           cargo build --locked
-          test -x "$MULTIFLOW_RELAY_BIN"
+          test -x "$PINNED_RELAY_BIN"
 
-      - name: Point both Swift harnesses at the pinned binary
-        run: |
-          mkdir -p Relay/multiflow-relay/target/debug
-          ln -s "$MULTIFLOW_RELAY_BIN" Relay/multiflow-relay/target/debug/multiflow-relay
-          test -x Relay/multiflow-relay/target/debug/multiflow-relay
-          test "$(realpath Relay/multiflow-relay/target/debug/multiflow-relay)" = "$MULTIFLOW_RELAY_BIN"
-
-      - name: Run all Swift package tests
+      - name: Run all Swift package tests against current relay
         id: swift_package
         run: swift test --package-path Packages/MultiflowCore
 
@@ -69,12 +69,12 @@ jobs:
           done
           exit "$failed"
 
-      - name: Run full macOS Xcode suite
+      - name: Run full macOS Xcode suite against pinned 0c98b3f lab relay
         # Collect Xcode results even when a package test fails; the job still fails.
         if: ${{ success() || steps.swift_package.outcome == 'failure' || steps.localhost_repetition.outcome == 'failure' }}
         run: |
           # xcodebuild passes TEST_RUNNER_* into XCTest with the prefix stripped.
-          export TEST_RUNNER_MULTIFLOW_RELAY_BIN="$MULTIFLOW_RELAY_BIN"
+          export TEST_RUNNER_MULTIFLOW_RELAY_BIN="$PINNED_RELAY_BIN"
           xcodebuild test \
             -parallel-testing-enabled NO \
             -project Multiflow.xcodeproj \
