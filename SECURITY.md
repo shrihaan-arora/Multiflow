@@ -31,3 +31,10 @@
   - **macOS Keychain & Stdin Provisioning:** Client-side relay PSKs are stored in macOS Keychain via `RelayCredentialStore` (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) using `--psk-stdin` (preferred, avoiding plaintext disk writes) or loaded strictly from owner-only (`0600`) files. Ordinary `rm -f` on SSD/APFS does not guarantee physical block erasure.
   - **Linux Relay Secrets:** `multiflow-relay keygen --out-dir` writes `identity.key` (`0600`), `psk.key` (`0600`), and `relay.json` (`0600`) owned by `multiflow:multiflow` inside `0700` `/etc/multiflow` and prints only public identity keys and SHA-256 fingerprints to stdout.
 - **Future Privileged Networking Requirements (Not Yet Implemented):** See [`Documentation/NETWORK_EXTENSION_FEASIBILITY.md`](Documentation/NETWORK_EXTENSION_FEASIBILITY.md) for the complete `NEPacketTunnelProvider` signing, routing, DNS, MTU, and fail-open design proposal.
+
+## 4. Remote Compatibility & Diagnostic Hygiene (Sprints 17–18)
+
+- **Trusted Overlay Allowlist:** Arbitrary CGNAT (`100.64.0.0/10`) destinations remain `.invalid` in `RelayScope` unless explicitly listed in `trustedTailscaleHosts`. Virtual VPN (`utun*`) and overlay interfaces remain excluded from physical multipath scheduling.
+- **Dashboard Transport Security:** `BallisticMetrics.validateDashboardURL(_:)` allows plaintext `http://` **only** on loopback (`127.0.0.1`, `localhost`, `::1`, `[::1]`) for SSH port-forwarded sessions; non-loopback remote/Tailscale endpoints must use `https://`.
+- **IPC Logging Redaction:** `PacketTunnelProvider.handleAppMessage(_:completionHandler:)` logs only byte counts, never raw IPC payload contents.
+- **Read-Only Diagnostic Utilities:** `tools/remote-readiness/` scripts are strictly read-only, accept placeholders/arguments, and never print private keys, PSKs, passwords, or auth tokens.
