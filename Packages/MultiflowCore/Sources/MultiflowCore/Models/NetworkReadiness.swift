@@ -2,15 +2,26 @@ import Foundation
 import Network
 
 public enum RelayScope: String, Sendable {
-    case lan = "Private IPv4", internet4 = "External IPv4", internet6 = "Global IPv6", invalid = "Invalid endpoint"
+    case lan = "Private IPv4"
+    case internet4 = "External IPv4"
+    case internet6 = "Global IPv6"
+    case tailscaleOverlay = "Trusted Tailscale IPv4"
+    case invalid = "Invalid endpoint"
 
+    /// Classifies an endpoint host while keeping arbitrary CGNAT (100.64.0.0/10) invalid.
     public init(_ host: String) {
+        self.init(host, trustedTailscaleHosts: [])
+    }
+
+    /// Permits 100.64.0.0/10 **only** when explicitly listed in `trustedTailscaleHosts`.
+    public init(_ host: String, trustedTailscaleHosts: Set<String>) {
         if let ip = IPv4Address(host), ip.interface == nil, ip.debugDescription == host {
             let b = ip.rawValue
             if b[0] == 10 || (b[0] == 172 && (16...31).contains(b[1])) || (b[0] == 192 && b[1] == 168) {
                 self = .lan
-            } else if b[0] == 0 || b[0] == 127 || b[0] >= 224 || ip.isLinkLocal ||
-                        (b[0] == 100 && (64...127).contains(b[1])) {
+            } else if b[0] == 100 && (64...127).contains(b[1]) {
+                self = trustedTailscaleHosts.contains(host) ? .tailscaleOverlay : .invalid
+            } else if b[0] == 0 || b[0] == 127 || b[0] >= 224 || ip.isLinkLocal {
                 self = .invalid
             } else { self = .internet4 }
         } else if let ip = IPv6Address(host), ip.interface == nil, ip.rawValue[0] & 0xe0 == 0x20 {
@@ -77,14 +88,14 @@ public struct PathReadiness: Sendable, Identifiable {
         return nil
     }
 
-    public init(_ info: NetworkInterfaceInfo, routes: [RouteEntry], host: String) {
+    public init(_ info: NetworkInterfaceInfo, routes: [RouteEntry], host: String, trustedTailscaleHosts: Set<String> = []) {
         self.info = info
         let defaults = routes.filter {
             $0.interfaceName == info.bsdName && UInt32($0.interfaceIndex) == info.index && $0.isUp && $0.isDefaultRoute
         }
         default4 = defaults.contains { $0.family == .ipv4 }
         default6 = defaults.contains { $0.family == .ipv6 }
-        let scope = RelayScope(host)
+        let scope = RelayScope(host, trustedTailscaleHosts: trustedTailscaleHosts)
         compatible = scope == .internet6 ? info.hasGlobalIPv6 : scope != .invalid && info.hasIPv4
         if !info.linkReady { limitation = info.linkLabel }
         else if ![.wifi, .wiredEthernet, .iPhoneUSB].contains(info.kind) { limitation = "Unsupported adapter" }
@@ -92,6 +103,8 @@ public struct PathReadiness: Sendable, Identifiable {
         else if !compatible { limitation = "No compatible relay address family" }
         else if scope == .lan && (info.kind == .iPhoneUSB || !info.sharesSubnet(with: host)) {
             limitation = "Private relay outside this local network"
+        } else if scope == .tailscaleOverlay {
+            limitation = "Trusted Tailscale overlay uses separate management route (excluded from physical bonding)"
         } else if scope == .internet6 && !default6 { limitation = "Missing IPv6 default route" }
         else if scope == .internet4 && !default4 { limitation = "Missing IPv4 default route" }
         else { limitation = nil }

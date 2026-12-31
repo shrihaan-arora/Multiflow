@@ -55,13 +55,29 @@ public struct BallisticMetrics: Sendable {
         return age + now.timeIntervalSince(received) >= 60
     }
 
-    public static func fetch() async throws -> Self {
+    public static let defaultLocalURL = URL(string: "http://127.0.0.1:8765/")!
+
+    /// Validates that plaintext HTTP is permitted only on loopback (preserving secure SSH tunnels);
+    /// any remote or Tailscale management dashboard URL must use HTTPS.
+    public static func validateDashboardURL(_ url: URL) throws -> URL {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), !host.isEmpty else {
+            throw URLError(.unsupportedURL)
+        }
+        let isLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        if scheme == "https" || (scheme == "http" && isLoopback) {
+            return url
+        }
+        throw URLError(.unsupportedURL)
+    }
+
+    public static func fetch(baseURL: URL = defaultLocalURL) async throws -> Self {
+        let targetURL = try validateDashboardURL(baseURL)
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.timeoutIntervalForResource = 6
         let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(from: URL(string: "http://127.0.0.1:8765/")!)
+        let (bytes, response) = try await session.bytes(from: targetURL)
         guard (response as? HTTPURLResponse)?.statusCode == 200, response.mimeType == "text/html"
         else { throw URLError(.badServerResponse) }
         var data = Data()

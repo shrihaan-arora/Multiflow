@@ -9,18 +9,53 @@ public struct BallisticProfile: Codable, Hashable, Sendable {
         "525832b72ca1807b09a01c32e35e20e74e8dbf492d6f8359e37f45cee99c4d21")!
     public let host: String
     public let port: UInt16
+    public let trustedTailscaleHosts: Set<String>
     public var endpoint: String { host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)" }
 
-    public init(host: String, port: UInt16) {
+    public init(host: String, port: UInt16, trustedTailscaleHosts: Set<String> = []) {
         self.host = host
         self.port = port
+        self.trustedTailscaleHosts = trustedTailscaleHosts
+    }
+
+    /// Loads an endpoint from environment (`MULTIFLOW_RELAY_HOST`, `MULTIFLOW_RELAY_PORT`,
+    /// optional comma-separated `MULTIFLOW_TRUSTED_TAILSCALE_HOSTS`), falling back to `lan`.
+    public static func configured(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fallback: Self = .lan
+    ) -> Self {
+        let host = environment["MULTIFLOW_RELAY_HOST"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (host?.isEmpty == false) ? host! : fallback.host
+        let resolvedPort: UInt16
+        if let rawPort = environment["MULTIFLOW_RELAY_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = UInt16(rawPort), parsed > 0 {
+            resolvedPort = parsed
+        } else {
+            resolvedPort = fallback.port
+        }
+        let trustedRaw = environment["MULTIFLOW_TRUSTED_TAILSCALE_HOSTS"] ?? ""
+        let trusted = Set(
+            trustedRaw
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        return Self(host: resolvedHost, port: resolvedPort, trustedTailscaleHosts: trusted)
+    }
+
+    public var scope: RelayScope {
+        RelayScope(host, trustedTailscaleHosts: trustedTailscaleHosts)
+    }
+
+    public var isTrustedTailscaleEndpoint: Bool {
+        port > 0 && scope == .tailscaleOverlay
     }
 
     /// Original LAN-only profile policy.
     public var valid: Bool { port > 0 && RelayScope(host) == .lan }
 
     public var validEndpoint: Bool {
-        port > 0 && RelayScope(host) != .invalid
+        port > 0 && scope != .invalid
     }
 
     static func eligible(_ kind: InterfaceKind, expensive: Bool, constrained: Bool) -> Bool {
@@ -49,10 +84,23 @@ public enum BallisticRelay {
         }
     }
 
-    static func recover(testOnly: Bool, update: Update,
-                        sleep: (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
-                        attempt: () async throws -> Void) async {
-        for index in 0...3 {
+    public static let maxBackoffSeconds: Int = 60
+
+    public static func backoffDelaySeconds(attemptIndex: Int, maxSeconds: Int = maxBackoffSeconds) -> Int {
+        let clampedExponent = min(max(0, attemptIndex), 5)
+        return min(maxSeconds, 2 << clampedExponent)
+    }
+
+    static func recover(
+        testOnly: Bool,
+        maxAttempts: Int = 4,
+        maxBackoffSeconds: Int = maxBackoffSeconds,
+        update: Update,
+        sleep: (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+        attempt: () async throws -> Void
+    ) async {
+        let lastIndex = max(0, maxAttempts - 1)
+        for index in 0...lastIndex {
             guard !Task.isCancelled else { break }
             await update(.connecting)
             do {
@@ -65,14 +113,57 @@ public enum BallisticRelay {
                 let message = error is HandshakeAuthenticationError
                     ? "UDP reply received · Authentication failed · " + error.localizedDescription
                     : error.localizedDescription
-                if testOnly || index == 3 || error is CredentialStoreError ||
+                if testOnly || index == lastIndex || error is CredentialStoreError ||
                     error is HandshakeAuthenticationError || error as? ConnectionIssue == .invalid {
                     await update(.failed(message))
                     return
                 }
-                let delay = 2 << index
+                let delay = backoffDelaySeconds(attemptIndex: index, maxSeconds: maxBackoffSeconds)
                 await update(.retry(delay, message))
                 do { try await sleep(delay) } catch { break }
+            }
+        }
+        await update(.disconnected)
+    }
+
+    static func recoverWithNetworkWake(
+        testOnly: Bool,
+        maxAttempts: Int = 10,
+        maxBackoffSeconds: Int = maxBackoffSeconds,
+        update: Update,
+        sleep: @escaping @Sendable (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+        waitForNetworkChange: @escaping @Sendable () async -> Void,
+        attempt: () async throws -> Void
+    ) async {
+        let lastIndex = max(0, maxAttempts - 1)
+        for index in 0...lastIndex {
+            guard !Task.isCancelled else { break }
+            await update(.connecting)
+            do {
+                try Task.checkCancellation()
+                try await attempt()
+                if !Task.isCancelled { return }
+                break
+            } catch {
+                if Task.isCancelled || error is CancellationError { break }
+                let message = error is HandshakeAuthenticationError
+                    ? "UDP reply received · Authentication failed · " + error.localizedDescription
+                    : error.localizedDescription
+                if testOnly || index == lastIndex || error is CredentialStoreError ||
+                    error is HandshakeAuthenticationError || error as? ConnectionIssue == .invalid {
+                    await update(.failed(message))
+                    return
+                }
+                let delay = backoffDelaySeconds(attemptIndex: index, maxSeconds: maxBackoffSeconds)
+                await update(.retry(delay, message))
+                do {
+                    try await withThrowingTaskGroup(of: Void.self) { group in
+                        group.addTask { try await sleep(delay) }
+                        group.addTask { await waitForNetworkChange() }
+                        _ = try await group.next()
+                        group.cancelAll()
+                    }
+                } catch { break }
             }
         }
         await update(.disconnected)
@@ -83,7 +174,7 @@ public enum BallisticRelay {
         let snapshot = try await InterfaceDiscoveryService().discoverSnapshot()
         guard let wifi = snapshot.interfaces.first(where: {
             BallisticProfile.eligible($0.kind, expensive: $0.isExpensive, constrained: $0.isConstrained)
-                && PathReadiness($0, routes: snapshot.routing.routes, host: profile.host).candidate
+                && PathReadiness($0, routes: snapshot.routing.routes, host: profile.host, trustedTailscaleHosts: profile.trustedTailscaleHosts).candidate
         }) else { throw ConnectionIssue.wifi }
         try Task.checkCancellation()
         let psk = try RelayCredentialStore.loadPSK(account: "ballistic-lan")
